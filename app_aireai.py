@@ -1,12 +1,12 @@
 import os
 import io
 import gc
+import base64
 import joblib
 import numpy as np
-import pandas as pd
-import gradio as gr
 from PIL import Image
 from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastembed import ImageEmbedding, TextEmbedding
 
@@ -54,32 +54,33 @@ for clase, lista_txt in PROMPTS_POR_CLASE.items():
         TEXTOS_PLANOS.append(t)
         MAPA_INDICES.append(clase)
 
-# 2. Vectorizar texto y LIBERAR de RAM inmediatamente (ahorra ~210 MB)
+# 2. Vectorizar texto y liberar RAM inmediatamente
 txt_model = TextEmbedding(model_name="Qdrant/clip-ViT-B-32-text")
 TEXT_EMBEDS = np.array(list(txt_model.embed(TEXTOS_PLANOS)), dtype=np.float32)
 del txt_model
 gc.collect()
 
-# 3. Cargar únicamente el codificador visual CLIP (~140 MB RAM)
+# 3. Cargar codificador visual CLIP
 img_model = ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision")
+gc.collect()
 
 ESTANDARES_GLOBALES = {
-    "🌍 OMS (Guía Global 2021 - 15 µg/m³)": {"pm25": 15.0, "no2": 25.0, "co": 4.0},
-    "🇺🇸 EPA EE. UU. (NAAQS - 35 µg/m³)": {"pm25": 35.0, "no2": 100.0, "co": 10.0},
-    "🇪🇺 Unión Europea (EEA - 25 µg/m³)": {"pm25": 25.0, "no2": 50.0, "co": 10.0},
-    "🇵🇪 Estándar Nacional / MINAM (50 µg/m³)": {"pm25": 50.0, "no2": 200.0, "co": 10.0},
+    "OMS": {"nombre": "OMS (Guía Global 2021 - 15 µg/m³)", "pm25": 15.0, "no2": 25.0, "co": 4.0},
+    "EPA": {"nombre": "EPA EE. UU. (NAAQS - 35 µg/m³)", "pm25": 35.0, "no2": 100.0, "co": 10.0},
+    "UE": {"nombre": "Unión Europea (EEA - 25 µg/m³)", "pm25": 25.0, "no2": 50.0, "co": 10.0},
+    "MINAM": {"nombre": "Estándar Nacional / MINAM (50 µg/m³)", "pm25": 50.0, "no2": 200.0, "co": 10.0},
 }
 
-def generar_mapa_calor_pil(dark_full, corte):
-    # Mapa de calor estilo Inferno en NumPy puro (sin OpenCV)
+def generar_mapa_calor_b64(dark_full, corte):
     norm = dark_full.astype(np.float32) / 255.0
     r = np.clip(norm * 2.2, 0, 1) * 255
     g = np.clip((norm - 0.35) * 1.8, 0, 1) * 255
     b = np.clip(np.sin(norm * np.pi) * 180, 0, 255)
     rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
-    # Línea amarilla horizontal en el corte del horizonte
     rgb[max(0, corte-1):min(rgb.shape[0], corte+2), :] = [255, 255, 0]
-    return rgb
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=80)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     ratio = pm25 / limite_norma
@@ -92,7 +93,7 @@ def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     else:
         return f"🔴 PELIGROSA (Supera límite {limite_norma:.0f} µg/m³)", "#dc2626", "Episodio crítico de contaminación atmosférica. Uso recomendado de mascarilla."
 
-def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora, horas_secas):
+def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     clases_vacias = {"limpio": 0.85, "humo": 0.03, "neblina": 0.05, "agua_riego": 0.02, "lluvia": 0.02, "trafico": 0.03}
     if imagen_rgb is None:
         es_hora_punta = (7 <= hora <= 9) or (12 <= hora <= 14) or (18 <= hora <= 21)
@@ -166,11 +167,11 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora, 
         f"Lluvia: {clases['lluvia']*100:.0f}% | Tráfico: {clases['trafico']*100:.0f}%"
     )
 
-    mapa_rgb = generar_mapa_calor_pil(dark_full, corte)
-    return mapa_rgb, fenomeno_str, factor_optico, humo_aditivo, no2_est, co_est, detalle, clases, confianza
+    mapa_b64 = generar_mapa_calor_b64(dark_full, corte)
+    return mapa_b64, fenomeno_str, factor_optico, humo_aditivo, no2_est, co_est, detalle, clases, confianza
 
 def calcular_core(
-    ubicacion, hemisferio, norma_sel, modo, imagen, temp, humedad, precip, vel_viento, dir_viento,
+    ubicacion, hemisferio, norma_clave, modo, imagen_rgb, temp, humedad, precip, vel_viento, dir_viento,
     hora, mes, amplitud_24h, horas_secas, pm25_actual, pm25_3h_antes
 ):
     rad = np.deg2rad(dir_viento)
@@ -204,97 +205,53 @@ def calcular_core(
         datos[f"vel_viento_lag_{lag}h"] = vel_viento
         datos[f"humedad_lag_{lag}h"] = min(100.0, humedad + (5.0 if lag in [6, 12] else 1.0))
 
-    if "Híbrido Nowcasting" in modo or modo == "hibrido":
+    if "Híbrido" in modo or modo == "hibrido":
         for lag in [1, 2, 3, 6, 12, 24]:
             datos[f"pm25_lag_{lag}h"] = pm25_actual if lag <= 2 else pm25_3h_antes
         datos["pm25_roll_mean_6h"] = (pm25_actual + pm25_3h_antes) / 2.0
-        X_in = pd.DataFrame([{f: datos.get(f, 0.0) for f in features_nowcast}])
+        X_in = np.array([[datos.get(f, 0.0) for f in features_nowcast]], dtype=np.float32)
         pm25_base = float(np.clip(modelo_nowcast.predict(X_in)[0], 0, None))
-        detalle_modelo = "LightGBM Híbrido Nowcasting (Prueba 2026: MAE 1.11 | R² 0.84)"
+        detalle_modelo = "LightGBM Híbrido Nowcasting (MAE 1.11 | R² 0.84)"
     else:
-        X_in = pd.DataFrame([{f: datos.get(f, 0.0) for f in features_virtual}])
+        X_in = np.array([[datos.get(f, 0.0) for f in features_virtual]], dtype=np.float32)
         pm25_base = float(np.clip(modelo_virtual.predict(X_in)[0], 0, None))
-        detalle_modelo = "LightGBM Sensor Virtual (Prueba 2026: MAE 4.27 | R² 0.18)"
+        detalle_modelo = "LightGBM Sensor Virtual (MAE 4.27 | R² 0.18)"
 
-    mapa_bruma, fenomeno, factor, humo_aditivo, no2_est, co_est, detalle_optico, clases, confianza = analizar_escena_con_ia(
-        imagen, humedad, precip, temp, vel_viento, hora, horas_secas
+    mapa_b64, fenomeno, factor, humo_aditivo, no2_est, co_est, detalle_optico, clases, confianza = analizar_escena_con_ia(
+        imagen_rgb, humedad, precip, temp, vel_viento, hora
     )
 
     pm25_final = max(0.0, (pm25_base * factor) + humo_aditivo)
-    limites = ESTANDARES_GLOBALES[norma_sel]
-    estado, color, recomendacion = evaluar_riesgo_global(pm25_final, limites["pm25"], norma_sel)
+    norma = ESTANDARES_GLOBALES.get(norma_clave, ESTANDARES_GLOBALES["OMS"])
+    estado, color, recomendacion = evaluar_riesgo_global(pm25_final, norma["pm25"], norma["nombre"])
 
     return {
-        "pm25_final": pm25_final,
+        "pm25": round(pm25_final, 2),
         "estado": estado,
         "color": color,
         "recomendacion": recomendacion,
-        "limites": limites,
-        "mapa_bruma": mapa_bruma,
-        "fenomeno": fenomeno,
-        "no2_est": no2_est,
-        "co_est": co_est,
+        "limite_pm25": norma["pm25"],
+        "limite_no2": norma["no2"],
+        "limite_co": norma["co"],
+        "norma_nombre": norma["nombre"],
+        "mapa_b64": mapa_b64,
+        "escena": fenomeno,
+        "exactitud": round(confianza, 1),
+        "no2": round(no2_est, 1),
+        "co": round(co_est, 2),
         "detalle_optico": detalle_optico,
         "detalle_modelo": detalle_modelo,
-        "clases": clases,
-        "confianza": confianza,
-        "punto_rocio": punto_rocio
+        "punto_rocio": round(punto_rocio, 1),
+        "probabilidades": {
+            "limpio": round(clases["limpio"] * 100),
+            "humo": round(clases["humo"] * 100),
+            "neblina": round(clases["neblina"] * 100),
+            "agua_riego": round(clases["agua_riego"] * 100),
+            "lluvia": round(clases["lluvia"] * 100),
+            "trafico": round(clases["trafico"] * 100)
+        }
     }
 
-def ejecutar_aireai(
-    ubicacion, hemisferio, norma_sel, modo, imagen, temp, humedad, precip, vel_viento, dir_viento,
-    hora, mes, amplitud_24h, horas_secas, pm25_actual, pm25_3h_antes
-):
-    res = calcular_core(
-        ubicacion, hemisferio, norma_sel, modo, imagen, temp, humedad, precip, vel_viento, dir_viento,
-        hora, mes, amplitud_24h, horas_secas, pm25_actual, pm25_3h_antes
-    )
-    pm25_final = res["pm25_final"]
-    limites = res["limites"]
-    color = res["color"]
-    porcentaje_norma = min(100.0, (pm25_final / limites["pm25"]) * 100.0)
-    titulo_estacion = ubicacion.strip().upper() if ubicacion.strip() else "ESTACIÓN AMBIENTAL GLOBAL"
-
-    tarjeta_html = f"""
-    <style>.aire span:not([style*="color"]), .aire b, .aire div:not([style*="color"]) {{color:#e2e8f0 !important;}}</style><div class="aire" style="border-radius: 14px; padding: 22px; background: #0f172a; color: #f8fafc; border-left: 8px solid {color}; font-family: system-ui, sans-serif;">
-        <div style="display: flex; justify-content: space-between; font-size: 12px; color: #94a3b8;">
-            <span>📍 {titulo_estacion} ({hemisferio.upper()})</span>
-            <span>NORMA: {norma_sel.split('(')[0].strip()}</span>
-        </div>
-        <div style="display: flex; align-items: baseline; gap: 14px; margin: 10px 0;">
-            <span style="font-size: 46px; font-weight: 800; color: {color};">{pm25_final:.2f}</span>
-            <span style="font-size: 18px; color: #cbd5e1;">µg/m³ PM₂.₅ total</span>
-        </div>
-        <div style="font-size: 17px; font-weight: 700; margin-bottom: 6px;">{res['estado']}</div>
-        <p style="font-size: 14px; color: #cbd5e1; margin: 0 0 12px 0;">{res['recomendacion']}</p>
-
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; background: #1e293b; padding: 12px; border-radius: 10px; margin-bottom: 12px;">
-            <div>
-                <div style="font-size: 11px; color: #94a3b8;">NO₂ ESTIMADO (Tráfico / Combustión)</div>
-                <div style="font-size: 18px; font-weight: 700; color: #38bdf8;">{res['no2_est']:.1f} µg/m³ <span style="font-size:11px; color:#94a3b8;">(Límite: {limites['no2']:.0f})</span></div>
-            </div>
-            <div>
-                <div style="font-size: 11px; color: #94a3b8;">CO ESTIMADO (Monóxido Carbono)</div>
-                <div style="font-size: 18px; font-weight: 700; color: #a78bfa;">{res['co_est']:.2f} mg/m³ <span style="font-size:11px; color:#94a3b8;">(Límite: {limites['co']:.0f})</span></div>
-            </div>
-        </div>
-
-        <div style="background: #1e293b; border-radius: 8px; height: 10px; width: 100%; overflow: hidden; margin-bottom: 8px;">
-            <div style="background: {color}; height: 100%; width: {porcentaje_norma:.1f}%;"></div>
-        </div>
-        <div style="margin-top:10px; padding-top:10px; border-top:1px solid #334155; font-size:13px; color:#e2e8f0;">
-            <b>Diagnóstico Multimodal:</b> {res['fenomeno']}<br>
-            <span style="color:#94a3b8; font-size:12px;">{res['detalle_optico']}</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; font-size: 11px; color: #64748b; margin-top:8px;">
-            <span>Uso límite normativo ({limites['pm25']:.0f} µg/m³): <b>{porcentaje_norma:.1f}%</b></span>
-            <span>{res['detalle_modelo']} + CLIP Vision AI</span>
-        </div>
-    </div>
-    """
-    return tarjeta_html, res["mapa_bruma"]
-
-# --- API FASTAPI PARA LA APP MÓVIL ---
 app = FastAPI(title="AIREAI Cerebro Real API")
 app.add_middleware(
     CORSMiddleware,
@@ -305,10 +262,13 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "modelo": "CLIP-ViT-B32 + LightGBM"}
+    return {"status": "ok", "cerebro": "CLIP-ViT-B32 + LightGBM Abancay"}
 
 @app.post("/analizar_tiempo_real")
-async def analizar_movil(
+async def analizar_tiempo_real(
+    ubicacion: str = Form("Abancay, Apurímac"),
+    hemisferio: str = Form("Hemisferio Sur"),
+    norma: str = Form("OMS"),
     modo: str = Form("virtual"),
     temp: float = Form(18.0),
     humedad: float = Form(55.0),
@@ -317,7 +277,10 @@ async def analizar_movil(
     dir_viento: float = Form(210.0),
     hora: int = Form(13),
     mes: int = Form(8),
+    amplitud_24h: float = Form(14.5),
+    horas_secas: int = Form(120),
     pm25_reciente: float = Form(12.0),
+    pm25_3h_antes: float = Form(10.5),
     imagen: UploadFile = File(None)
 ):
     img_rgb = None
@@ -326,82 +289,91 @@ async def analizar_movil(
         pil = Image.open(io.BytesIO(contenido)).convert("RGB")
         img_rgb = np.array(pil)
 
-    res = calcular_core(
-        "Abancay", "Hemisferio Sur", "🌍 OMS (Guía Global 2021 - 15 µg/m³)", modo,
-        img_rgb, temp, humedad, precip, viento, dir_viento,
-        hora, mes, 14.5, 120, pm25_reciente, pm25_reciente
+    return calcular_core(
+        ubicacion, hemisferio, norma, modo, img_rgb,
+        temp, humedad, precip, viento, dir_viento,
+        hora, mes, amplitud_24h, horas_secas, pm25_reciente, pm25_3h_antes
     )
-    c = res["clases"]
-    return {
-        "pm25": round(res["pm25_final"], 2),
-        "estado": res["estado"],
-        "recomendacion": res["recomendacion"],
-        "color": res["color"],
-        "escena": res["fenomeno"],
-        "exactitud": round(res["confianza"], 1),
-        "no2": round(res["no2_est"], 1),
-        "co": round(res["co_est"], 2),
-        "punto_rocio": round(res["punto_rocio"], 1),
-        "probabilidades": {
-            "limpio": round(c["limpio"] * 100),
-            "humo": round((c["humo"] + c["trafico"]) * 100),
-            "neblina": round((c["neblina"] + c["lluvia"] + c["agua_riego"]) * 100),
-            "agua_riego": round(c["agua_riego"] * 100),
-            "trafico": round(c["trafico"] * 100),
-            "lluvia": round(c["lluvia"] * 100)
-        }
-    }
 
-# --- INTERFAZ GRADIO WEB ---
-with gr.Blocks(title="AIREAI Global - Monitor Ambiental Inteligente") as demo:
-    gr.Markdown("""
-    # 🌍 AIREAI Global — Monitor Integral de Calidad del Aire, Emisiones y Clima
-    Arquitectura Multimodal: **LightGBM Meteorológico** + **Visión Semántica CLIP (Prompt Ensembling)** para distinguir humo, neblina, riego/agua, lluvia y tráfico.
-    """)
-    with gr.Row():
-        with gr.Column(scale=1):
-            with gr.Group():
-                gr.Markdown("### 🌐 Configuración Regional y Normativa")
-                ubicacion = gr.Textbox(value="Estación Urbana / Nodo Ambiental", label="Nombre de Ciudad o Estación")
-                with gr.Row():
-                    hemisferio = gr.Dropdown(["Hemisferio Sur", "Hemisferio Norte"], value="Hemisferio Sur", label="Hemisferio")
-                    norma_sel = gr.Dropdown(list(ESTANDARES_GLOBALES.keys()), value="🌍 OMS (Guía Global 2021 - 15 µg/m³)", label="Estándar de Calidad del Aire")
-
-            modo = gr.Radio(
-                ["Sensor Virtual + Cámara (Clima + Visión)", "Híbrido Nowcasting t+1h (Clima + Sensor IoT + Visión)"],
-                value="Sensor Virtual + Cámara (Clima + Visión)",
-                label="Modo de Operación"
-            )
-            cam_input = gr.Image(sources=["webcam", "upload"], label="📷 Cámara Web o Foto (Calle + Horizonte)")
-            with gr.Group():
-                gr.Markdown("### 🌦️ Variables Meteorológicas")
-                temp = gr.Slider(-15.0, 45.0, value=18.0, step=0.1, label="Temperatura (°C)")
-                humedad = gr.Slider(5.0, 100.0, value=55.0, step=1.0, label="Humedad Relativa (%)")
-                precip = gr.Slider(0.0, 50.0, value=0.0, step=0.1, label="Precipitación Horaria (mm/h)")
-                vel_viento = gr.Slider(0.0, 25.0, value=1.2, step=0.1, label="Velocidad del Viento (m/s)")
-                dir_viento = gr.Slider(0, 360, value=210, step=5, label="Dirección del Viento (°)")
-            with gr.Group():
-                gr.Markdown("### ⏱️ Estacionalidad e Inercia Atmosférica")
-                with gr.Row():
-                    hora = gr.Slider(0, 23, value=13, step=1, label="Hora del día (0-23h)")
-                    mes = gr.Slider(1, 12, value=8, step=1, label="Mes del año (1-12)")
-                amplitud_24h = gr.Slider(1.0, 28.0, value=14.5, step=0.5, label="Amplitud Térmica 24h (°C)")
-                horas_secas = gr.Slider(0, 500, value=120, step=6, label="Horas Consecutivas sin Lluvia")
-            with gr.Group():
-                gr.Markdown("### 📡 Sensor IoT Local (Solo Modo Híbrido)")
-                pm25_actual = gr.Slider(0.0, 300.0, value=12.0, step=0.5, label="PM₂.₅ Hora Actual (µg/m³)")
-                pm25_3h_antes = gr.Slider(0.0, 300.0, value=10.5, step=0.5, label="PM₂.₅ hace 3 horas (µg/m³)")
-            btn = gr.Button("Ejecutar Diagnóstico Integral", variant="primary")
-
-        with gr.Column(scale=1):
-            salida_html = gr.HTML()
-            salida_mapa = gr.Image(label="Mapa Óptico Dual (Línea Amarilla: División Horizonte / Suelo)")
-
-    inputs_all = [ubicacion, hemisferio, norma_sel, modo, cam_input, temp, humedad, precip, vel_viento, dir_viento, hora, mes, amplitud_24h, horas_secas, pm25_actual, pm25_3h_antes]
-    btn.click(ejecutar_aireai, inputs_all, [salida_html, salida_mapa])
-    demo.load(ejecutar_aireai, inputs_all, [salida_html, salida_mapa])
-
-app = gr.mount_gradio_app(app, demo, path="/")
+@app.get("/", response_class=HTMLResponse)
+def web_gradio_style():
+    return """<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AIREAI Global — Monitor Ambiental Inteligente</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 20px; }
+  .wrap { max-width: 1120px; margin: auto; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media(max-width:850px){ .grid { grid-template-columns: 1fr; } }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 8px 0 4px; }
+  input, select { width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  button { width: 100%; background: #f97316; color: #fff; border: none; padding: 13px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 15px; }
+  .res-dark { border-radius: 14px; padding: 22px; background: #0f172a; color: #f8fafc; border-left: 8px solid #16a34a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h2>🌍 AIREAI Global — Monitor Integral de Calidad del Aire (CLIP + LightGBM)</h2>
+  <div class="grid">
+    <div>
+      <div class="card">
+        <label>Ciudad / Estación</label><input id="ubicacion" value="Abancay, Apurímac">
+        <div class="row2">
+          <div><label>Norma</label><select id="norma"><option value="OMS">OMS (15 µg/m³)</option><option value="UE">Unión Europea (25 µg/m³)</option><option value="EPA">EPA EE.UU. (35 µg/m³)</option><option value="MINAM">MINAM Perú (50 µg/m³)</option></select></div>
+          <div><label>Modo</label><select id="modo"><option value="virtual">Sensor Virtual + Visión</option><option value="hibrido">Híbrido Nowcasting</option></select></div>
+        </div>
+        <label>📷 Subir Imagen o Captura (Cielo / Humo / Calle)</label><input type="file" id="imagen" accept="image/*">
+        <div class="row2">
+          <div><label>Temperatura (°C)</label><input type="number" id="temp" value="18.0" step="0.1"></div>
+          <div><label>Humedad (%)</label><input type="number" id="humedad" value="55"></div>
+          <div><label>Lluvia (mm/h)</label><input type="number" id="precip" value="0.0" step="0.1"></div>
+          <div><label>Viento (m/s)</label><input type="number" id="viento" value="1.2" step="0.1"></div>
+        </div>
+        <br><button onclick="analizar()">Ejecutar Diagnóstico Integral</button>
+      </div>
+    </div>
+    <div>
+      <div id="salida" class="res-dark">Listo. Sube una imagen o pulsa Ejecutar Diagnóstico Integral.</div>
+      <div class="card" style="margin-top:14px;text-align:center;"><img id="mapa" style="max-width:100%;border-radius:8px;display:none;"></div>
+    </div>
+  </div>
+</div>
+<script>
+async function analizar(){
+  const fd = new FormData();
+  fd.append("ubicacion", document.getElementById("ubicacion").value);
+  fd.append("norma", document.getElementById("norma").value);
+  fd.append("modo", document.getElementById("modo").value);
+  fd.append("temp", document.getElementById("temp").value);
+  fd.append("humedad", document.getElementById("humedad").value);
+  fd.append("precip", document.getElementById("precip").value);
+  fd.append("viento", document.getElementById("viento").value);
+  const f = document.getElementById("imagen").files[0];
+  if(f) fd.append("imagen", f);
+  document.getElementById("salida").innerHTML = "Analizando con CLIP + LightGBM...";
+  const r = await fetch("/analizar_tiempo_real", {method:"POST", body:fd});
+  const d = await r.json();
+  document.getElementById("salida").style.borderLeftColor = d.color;
+  document.getElementById("salida").innerHTML = `
+    <div style="font-size:42px;font-weight:800;color:${d.color}">${d.pm25} <span style="font-size:16px;color:#cbd5e1">µg/m³ PM2.5</span></div>
+    <div style="font-size:16px;font-weight:700;margin:6px 0">${d.estado}</div>
+    <p style="color:#cbd5e1">${d.recomendacion}</p>
+    <div style="background:#1e293b;padding:10px;border-radius:8px;margin:10px 0">
+      <b>NO₂:</b> ${d.no2} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${d.co} mg/m³ &nbsp;|&nbsp; <b>Exactitud Visual:</b> ${d.exactitud}%
+    </div>
+    <div><b>Diagnóstico:</b> ${d.escena}<br><small style="color:#94a3b8">${d.detalle_optico}</small></div>`;
+  if(d.mapa_b64){
+    const img = document.getElementById("mapa");
+    img.src = "data:image/jpeg;base64," + d.mapa_b64;
+    img.style.display = "block";
+  }
+}
+</script>
+</body></html>"""
 
 if __name__ == "__main__":
     import uvicorn
