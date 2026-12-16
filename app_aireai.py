@@ -1,6 +1,6 @@
 import os
 import io
-import cv2
+import gc
 import joblib
 import numpy as np
 import pandas as pd
@@ -10,6 +10,7 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastembed import ImageEmbedding, TextEmbedding
 
+# 1. Cargar modelos reales entrenados en Abancay
 RUTA_BASE = "/content/drive/MyDrive/funda" if os.path.exists("/content/drive/MyDrive/funda") else "."
 art_virtual = joblib.load(f"{RUTA_BASE}/modelo_aireai_sensor_virtual.pkl")
 art_nowcast = joblib.load(f"{RUTA_BASE}/modelo_aireai_hibrido_nowcasting.pkl")
@@ -18,10 +19,6 @@ modelo_virtual = art_virtual["modelo"]
 features_virtual = art_virtual["features"]
 modelo_nowcast = art_nowcast["modelo"]
 features_nowcast = art_nowcast["features"]
-
-# CLIP ViT-B/32 cuantizado en ONNX (misma precisión semántica en ~180 MB de RAM)
-img_model = ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision")
-txt_model = TextEmbedding(model_name="Qdrant/clip-ViT-B-32-text")
 
 PROMPTS_POR_CLASE = {
     "limpio": [
@@ -57,8 +54,14 @@ for clase, lista_txt in PROMPTS_POR_CLASE.items():
         TEXTOS_PLANOS.append(t)
         MAPA_INDICES.append(clase)
 
-# Pre-calcular embeddings de texto una sola vez al arrancar (velocidad máxima)
-TEXT_EMBEDS = np.array(list(txt_model.embed(TEXTOS_PLANOS)))
+# 2. Vectorizar texto y LIBERAR de RAM inmediatamente (ahorra ~210 MB)
+txt_model = TextEmbedding(model_name="Qdrant/clip-ViT-B-32-text")
+TEXT_EMBEDS = np.array(list(txt_model.embed(TEXTOS_PLANOS)), dtype=np.float32)
+del txt_model
+gc.collect()
+
+# 3. Cargar únicamente el codificador visual CLIP (~140 MB RAM)
+img_model = ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision")
 
 ESTANDARES_GLOBALES = {
     "🌍 OMS (Guía Global 2021 - 15 µg/m³)": {"pm25": 15.0, "no2": 25.0, "co": 4.0},
@@ -66,6 +69,17 @@ ESTANDARES_GLOBALES = {
     "🇪🇺 Unión Europea (EEA - 25 µg/m³)": {"pm25": 25.0, "no2": 50.0, "co": 10.0},
     "🇵🇪 Estándar Nacional / MINAM (50 µg/m³)": {"pm25": 50.0, "no2": 200.0, "co": 10.0},
 }
+
+def generar_mapa_calor_pil(dark_full, corte):
+    # Mapa de calor estilo Inferno en NumPy puro (sin OpenCV)
+    norm = dark_full.astype(np.float32) / 255.0
+    r = np.clip(norm * 2.2, 0, 1) * 255
+    g = np.clip((norm - 0.35) * 1.8, 0, 1) * 255
+    b = np.clip(np.sin(norm * np.pi) * 180, 0, 255)
+    rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    # Línea amarilla horizontal en el corte del horizonte
+    rgb[max(0, corte-1):min(rgb.shape[0], corte+2), :] = [255, 255, 0]
+    return rgb
 
 def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     ratio = pm25 / limite_norma
@@ -87,9 +101,8 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora, 
         co_est = (0.45 * factor_trafico) / (vel_viento + 0.6)
         return None, "Sin cámara activa", 1.0, 0.0, no2_est, co_est, "Operando mediante inferencia meteorológica.", clases_vacias, 90.0
 
-    # 1. Inferencia Visual Semántica con CLIP (Prompt Ensembling)
     pil_img = Image.fromarray(imagen_rgb)
-    img_emb = np.array(list(img_model.embed([pil_img]))[0])
+    img_emb = np.array(list(img_model.embed([pil_img]))[0], dtype=np.float32)
     logits = (TEXT_EMBEDS @ img_emb) * 100.0
     exp_l = np.exp(logits - np.max(logits))
     probs_raw = exp_l / exp_l.sum()
@@ -153,10 +166,7 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora, 
         f"Lluvia: {clases['lluvia']*100:.0f}% | Tráfico: {clases['trafico']*100:.0f}%"
     )
 
-    mapa_calor = cv2.applyColorMap(dark_full, cv2.COLORMAP_INFERNO)
-    cv2.line(mapa_calor, (0, corte), (w, corte), (0, 255, 255), 2)
-    mapa_rgb = cv2.cvtColor(mapa_calor, cv2.COLOR_BGR2RGB)
-
+    mapa_rgb = generar_mapa_calor_pil(dark_full, corte)
     return mapa_rgb, fenomeno_str, factor_optico, humo_aditivo, no2_est, co_est, detalle, clases, confianza
 
 def calcular_core(
