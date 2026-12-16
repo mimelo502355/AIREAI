@@ -49,7 +49,7 @@ ESTANDARES_GLOBALES = {
 }
 
 # ==============================================================================
-# 2. MOTORES DE VISIÓN ARTIFICIAL DE ALTA PRECISIÓN
+# 2. MOTORES DE VISIÓN ARTIFICIAL MULTIMODAL (AUTODETECCIÓN DE MODELOS ACTIVOS)
 # ==============================================================================
 def generar_mapa_calor_b64(dark_full, corte):
     norm = dark_full.astype(np.float32) / 255.0
@@ -101,11 +101,28 @@ def obtener_modelos_groq_activos():
     return multimodales
 
 def inferencia_gemini_vision(pil_img, prompt):
-    """Motor alternativo gratuito de vision multimodal (Google Gemini Flash)."""
+    """Consulta el catalogo vivo de Gemini y usa el modelo multimodal vigente."""
     if not GEMINI_API_KEY:
         raise RuntimeError("Falta GEMINI_API_KEY")
+
+    list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    req_list = urllib.request.Request(list_url, method="GET")
+    with urllib.request.urlopen(req_list, timeout=10) as resp:
+        modelos_data = json.loads(resp.read().decode("utf-8"))
+
+    candidatos = []
+    for m in modelos_data.get("models", []):
+        nombre = m.get("name", "")
+        metodos = m.get("supportedGenerationMethods", [])
+        if "generateContent" in metodos and "gemini" in nombre.lower():
+            if not any(x in nombre.lower() for x in ["embedding", "aqa", "imagen", "veo", "tts", "robotics", "computer-use"]):
+                candidatos.append(nombre)
+
+    candidatos.sort(key=lambda n: (0 if "flash" in n else 1, n))
+    if not candidatos:
+        raise RuntimeError("Sin modelos Gemini activos en la clave")
+
     img_b64 = imagen_a_b64(pil_img, 512)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     body = json.dumps({
         "contents": [{
             "parts": [
@@ -113,26 +130,42 @@ def inferencia_gemini_vision(pil_img, prompt):
                 {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
             ]
         }],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 250}
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 260}
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    ini, fin = txt.find("{"), txt.rfind("}") + 1
-    parsed = json.loads(txt[ini:fin])
-    clases = {
-        "humo": float(parsed.get("humo", 0.0)),
-        "trafico": float(parsed.get("trafico", 0.0)),
-        "neblina": float(parsed.get("neblina", 0.0)),
-        "agua_riego": float(parsed.get("agua_riego", 0.0)),
-        "lluvia": float(parsed.get("lluvia", 0.0)),
-        "limpio": float(parsed.get("limpio", 0.0)),
-    }
-    obs = "[Gemini-2.5-Flash] " + str(parsed.get("observacion", ""))
-    return clases, obs
 
-def inferencia_vlm_groq(pil_img):
+    ultimo_err = "Sin respuesta de Gemini"
+    for modelo_full in candidatos[:5]:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/{modelo_full}:generateContent?key={GEMINI_API_KEY}"
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            ini, fin = txt.find("{"), txt.rfind("}") + 1
+            if ini == -1 or fin <= ini:
+                raise RuntimeError(f"JSON invalido: {txt[:60]}")
+            parsed = json.loads(txt[ini:fin])
+            clases = {
+                "humo": float(parsed.get("humo", 0.0)),
+                "trafico": float(parsed.get("trafico", 0.0)),
+                "neblina": float(parsed.get("neblina", 0.0)),
+                "agua_riego": float(parsed.get("agua_riego", 0.0)),
+                "lluvia": float(parsed.get("lluvia", 0.0)),
+                "limpio": float(parsed.get("limpio", 0.0)),
+            }
+            tag = modelo_full.replace("models/", "")
+            obs = f"[{tag}] " + str(parsed.get("observacion", ""))
+            return clases, obs
+        except urllib.error.HTTPError as he:
+            detalle = he.read().decode("utf-8", errors="ignore")
+            ultimo_err = f"{modelo_full} -> HTTP {he.code}: {detalle[:70]}"
+        except Exception as ex:
+            ultimo_err = f"{modelo_full} -> {str(ex)[:70]}"
+
+    raise RuntimeError(ultimo_err)
+
+def inferencia_vlm_principal(pil_img):
     prompt = (
         "Eres un sensor optico experto en calidad del aire. Observa toda la imagen (incluyendo chimeneas industriales, "
         "smog urbano, incendios, autos, tubos de escape, cerros, cielo y suelo) y clasifica en estas 6 categorias:\n"
@@ -148,6 +181,14 @@ def inferencia_vlm_groq(pil_img):
 
     ultimo_error = "Sin API Key multimodal"
 
+    # 1. Priorizar Gemini Multimodal (gratuito y activo)
+    if GEMINI_API_KEY:
+        try:
+            return inferencia_gemini_vision(pil_img, prompt)
+        except Exception as e:
+            ultimo_error = str(e)
+
+    # 2. Intentar Groq Multimodal si tiene modelos vision activos
     if GROQ_API_KEY:
         img_b64 = imagen_a_b64(pil_img, 512)
         try:
@@ -155,9 +196,6 @@ def inferencia_vlm_groq(pil_img):
         except Exception as e:
             modelos_disponibles = []
             ultimo_error = f"Error catalogo Groq: {str(e)[:60]}"
-
-        if not modelos_disponibles and "Error" not in ultimo_error:
-            ultimo_error = "Groq sin modelos vision activos"
 
         for modelo_id in modelos_disponibles:
             try:
@@ -206,9 +244,6 @@ def inferencia_vlm_groq(pil_img):
             except Exception as ex:
                 ultimo_error = f"{modelo_id} -> {str(ex)[:70]}"
 
-    if GEMINI_API_KEY:
-        return inferencia_gemini_vision(pil_img, prompt)
-
     raise RuntimeError(ultimo_error)
 
 def llamar_siglip_crop(pil_crop):
@@ -254,7 +289,7 @@ def inferencia_siglip_multizona(pil_img):
     return combinado
 
 def inferencia_fisica_emergencia(imagen_rgb):
-    """Analizador espectral DCP mejorado (detecta smog industrial, humo y cielo limpio)."""
+    """Analizador espectral DCP de respaldo."""
     h, w, _ = imagen_rgb.shape
     corte = int(h * 0.62)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
@@ -307,7 +342,7 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     err_vlm = ""
 
     try:
-        clases, observacion_ia = inferencia_vlm_groq(pil_img)
+        clases, observacion_ia = inferencia_vlm_principal(pil_img)
         motor_usado = "Visión Multimodal IA"
     except Exception as e:
         err_vlm = str(e)
@@ -471,8 +506,8 @@ app.add_middleware(
 def health():
     return {
         "status": "ok",
-        "groq_vision_activo": bool(GROQ_API_KEY),
         "gemini_vision_activo": bool(GEMINI_API_KEY),
+        "groq_vision_activo": bool(GROQ_API_KEY),
         "siglip_hf_activo": bool(HF_TOKEN)
     }
 
@@ -820,16 +855,16 @@ async function analizar(silencioso = false){
 @app.get("/", response_class=HTMLResponse)
 def web_gradio_style():
     if GEMINI_API_KEY:
-        token_badge = "● Gemini-2.5-Flash + Groq Vision + LightGBM"
+        token_badge = "● Gemini Vision Multimodal + LightGBM"
         badge_bg, badge_fg = "#dcfce7", "#166534"
     elif GROQ_API_KEY:
-        token_badge = "● Visión Multimodal IA + Espectro DCP + LightGBM"
+        token_badge = "● Groq Vision Multimodal + LightGBM"
         badge_bg, badge_fg = "#dcfce7", "#166534"
     elif HF_TOKEN:
         token_badge = "● SigLIP-SO400M Multi-Zona + LightGBM"
         badge_bg, badge_fg = "#dcfce7", "#166534"
     else:
-        token_badge = "● Espectro DCP + LightGBM (Agrega GEMINI_API_KEY o HF_TOKEN)"
+        token_badge = "● Espectro DCP + LightGBM"
         badge_bg, badge_fg = "#fef3c7", "#92400e"
 
     return (
