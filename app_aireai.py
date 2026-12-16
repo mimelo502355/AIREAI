@@ -11,7 +11,9 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-# 1. Cargar modelos reales entrenados en Abancay
+# ==============================================================================
+# 1. CARGA DE MODELOS ENTRENADOS EN ABANCAY (LightGBM)
+# ==============================================================================
 RUTA_BASE = "/content/drive/MyDrive/funda" if os.path.exists("/content/drive/MyDrive/funda") else "."
 art_virtual = joblib.load(f"{RUTA_BASE}/modelo_aireai_sensor_virtual.pkl")
 art_nowcast = joblib.load(f"{RUTA_BASE}/modelo_aireai_hibrido_nowcasting.pkl")
@@ -24,39 +26,16 @@ features_nowcast = art_nowcast["features"]
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 CLIP_URL = "https://router.huggingface.co/hf-inference/models/openai/clip-vit-base-patch32"
 
-PROMPTS_POR_CLASE = {
-    "limpio": [
-        "a clear sunny outdoor landscape, green mountains or clean city street with blue sky and high visibility",
-        "a clean indoor room, bedroom, office, wall or normal environment with clean air and no smoke"
-    ],
-    "humo": [
-        "wildfire smoke plume rising from burning forest, hills or dry grass fire with flames or dark ash",
-        "thick grey or black toxic smoke cloud from burning garbage or industrial fire"
-    ],
-    "neblina": [
-        "clean natural white morning fog, cool mountain mist or low clouds covering green hills with no fire and no smoke",
-        "peaceful misty valley with white cloud fog and damp vegetation, zero fire"
-    ],
-    "agua_riego": [
-        "agricultural sprinkler irrigation spraying water mist over green crops",
-        "water spray, fountain, waterfall mist or garden hose watering plants"
-    ],
-    "lluvia": [
-        "dark heavy rain clouds, overcast stormy sky about to rain",
-        "rainy weather with wet streets and dark storm clouds"
-    ],
-    "trafico": [
-        "heavy road traffic congestion with cars, buses and vehicle exhaust fumes",
-        "busy highway with trucks emitting dark diesel exhaust smoke"
-    ]
+# Prompts visuales puros y altamente discriminativos (sin ambigüedad)
+ETIQUETAS_CLIP = {
+    "wildfire smoke plume, forest fire burning, thick grey or white smoke rising from fire": "humo",
+    "white morning fog, natural mountain mist or low clouds on green hills without fire": "neblina",
+    "busy street traffic with cars, buses and vehicle exhaust smoke": "trafico",
+    "water sprinkler irrigation spraying water mist on green plants": "agua_riego",
+    "dark heavy rain storm clouds and rainy overcast sky": "lluvia",
+    "clear sunny landscape with blue sky or clean indoor room with no smoke": "limpio",
 }
-
-TEXTOS_PLANOS = []
-MAPA_CLASE = {}
-for clase, lista_txt in PROMPTS_POR_CLASE.items():
-    for t in lista_txt:
-        TEXTOS_PLANOS.append(t)
-        MAPA_CLASE[t] = clase
+LISTA_LABELS = list(ETIQUETAS_CLIP.keys())
 
 ESTANDARES_GLOBALES = {
     "OMS": {"nombre": "OMS (Guía Global 2021 - 15 µg/m³)", "pm25": 15.0, "no2": 25.0, "co": 4.0},
@@ -65,6 +44,9 @@ ESTANDARES_GLOBALES = {
     "MINAM": {"nombre": "Estándar Nacional / MINAM (50 µg/m³)", "pm25": 50.0, "no2": 200.0, "co": 10.0},
 }
 
+# ==============================================================================
+# 2. MOTOR DE VISIÓN ARTIFICIAL AUTÓNOMO (INDEPENDIENTE DE LOS SLIDERS)
+# ==============================================================================
 def generar_mapa_calor_b64(dark_full, corte):
     norm = dark_full.astype(np.float32) / 255.0
     r = np.clip(norm * 2.2, 0, 1) * 255
@@ -87,18 +69,18 @@ def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     else:
         return f"🔴 PELIGROSA (Supera límite {limite_norma:.0f} µg/m³)", "#dc2626", "Episodio crítico de contaminación atmosférica. Uso recomendado de mascarilla."
 
-def clasificar_clip_http(imagen_rgb):
+def inferencia_clip_remota(imagen_rgb):
     if not HF_TOKEN:
-        raise RuntimeError("NO_TOKEN")
+        return None
     pil = Image.fromarray(imagen_rgb)
     pil.thumbnail((336, 336))
     buf = io.BytesIO()
-    pil.save(buf, format="JPEG", quality=85)
+    pil.save(buf, format="JPEG", quality=88)
     img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     payload = json.dumps({
         "inputs": img_b64,
-        "parameters": {"candidate_labels": TEXTOS_PLANOS}
+        "parameters": {"candidate_labels": LISTA_LABELS}
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -114,27 +96,28 @@ def clasificar_clip_http(imagen_rgb):
         res = json.loads(resp.read().decode("utf-8"))
 
     if isinstance(res, dict) and "error" in res:
-        raise RuntimeError(res["error"])
+        return None
 
-    clases = {k: 0.0 for k in PROMPTS_POR_CLASE.keys()}
+    clases = {"limpio": 0.0, "humo": 0.0, "neblina": 0.0, "agua_riego": 0.0, "lluvia": 0.0, "trafico": 0.0}
     for item in res:
         lbl = item.get("label", "")
         sc = float(item.get("score", 0.0))
-        if lbl in MAPA_CLASE:
-            clases[MAPA_CLASE[lbl]] += sc
+        if lbl in ETIQUETAS_CLIP:
+            clases[ETIQUETAS_CLIP[lbl]] += sc
     return clases
 
-def clasificar_respaldo_calibrado(imagen_rgb, humedad, precip):
+def inferencia_fisica_pura_imagen(imagen_rgb):
     """
-    Separa físicamente NEBLINA NATURAL vs. HUMO DE INCENDIO sin depender solo del slider de humedad:
-    - Neblina natural: dispersión de Mie uniforme y fría (B >= R - 0.02), brillo alto (> 0.55),
-      suavidad horizontal alta (sin columnas turbulentas) y ausencia de tonos cálidos de combustión.
-    - Humo / Incendio: presencia de tonos cálidos/pardos (R > B + 0.04) o núcleos oscuros de hollín,
-      turbulencia de pluma (varianza espacial en bordes) o focos de llama.
+    Analizador 100% basado en la física óptica de la imagen (sin depender de los sliders):
+    - Separa humo turbulento (columnas, volutas de humo, bordes irregulares, subtono cálido/carbón o llamas)
+    - Separa neblina laminar (velo blanco-frío homogéneo que cubre el horizonte de lado a lado)
+    - Separa cielo azul limpio / interiores estables
+    - Separa tormenta oscura y tráfico urbano
     """
     h, w, _ = imagen_rgb.shape
-    corte = int(h * 0.65)
+    corte = int(h * 0.62)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
+    inf = imagen_rgb[corte:, :, :].astype(np.float32) / 255.0
     full = imagen_rgb.astype(np.float32) / 255.0
 
     R, G, B = sup[:, :, 0], sup[:, :, 1], sup[:, :, 2]
@@ -142,41 +125,59 @@ def clasificar_respaldo_calibrado(imagen_rgb, humedad, precip):
     bright = np.max(sup, axis=2)
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
-    # Gradiente horizontal vs vertical (la neblina es estratificada horizontalmente; el humo sube en columnas)
-    grad_x = float(np.abs(np.diff(bright, axis=1)).mean())
-    grad_y = float(np.abs(np.diff(bright, axis=0)).mean())
-    std_sup = float(np.std(bright))
+    # 1. Textura de volutas (desviación estándar local en bloques 8x8)
+    bh, bw = max(1, sup.shape[0] // 8), max(1, sup.shape[1] // 8)
+    bloques = bright[:bh*8, :bw*8].reshape(bh, 8, bw, 8).std(axis=(1, 3))
+    turbulencia_local = float(np.mean(bloques))
+    std_global = float(np.std(bright))
 
-    # Máscaras espectrales
-    velo_blanco = (dark > 0.45) & (sat < 0.25)
-    frac_velo = float(np.mean(velo_blanco))
-    frac_velo_frio = float(np.mean(velo_blanco & (B >= R - 0.015)))  # Neblina blanca/azulada fría
-    frac_velo_calido = float(np.mean(velo_blanco & (R > B + 0.035))) # Humo parduzco/amarillento
-    frac_foco_llama = float(np.mean((full[:, :, 0] > 0.82) & (full[:, :, 1] > 0.40) & (full[:, :, 2] < 0.30)))
-    frac_cielo_azul = float(np.mean((B > R + 0.07) & (B > 0.35)))
-    oscurecimiento = float(np.mean(bright < 0.20))
+    # 2. Concentración de pluma (diferencia entre zonas de humo denso y cielo despejado)
+    p90_dark = float(np.percentile(dark, 90))
+    p20_dark = float(np.percentile(dark, 20))
+    rango_pluma = p90_dark - p20_dark
 
-    clases = {"limpio": 0.72, "humo": 0.04, "neblina": 0.08, "agua_riego": 0.04, "lluvia": 0.05, "trafico": 0.07}
+    # 3. Espectro de color
+    velo = (dark > 0.36) & (sat < 0.26)
+    frac_velo = float(np.mean(velo))
+    frac_velo_frio = float(np.mean(velo & (B >= R - 0.008)))
+    frac_velo_calido = float(np.mean(velo & (R > B + 0.02)))
+    frac_humo_gris_denso = float(np.mean((bright > 0.20) & (bright < 0.58) & (sat < 0.16) & (R >= B - 0.01)))
+    frac_llama = float(np.mean((full[:, :, 0] > 0.78) & (full[:, :, 1] > 0.32) & (full[:, :, 2] < 0.32)))
+    frac_azul = float(np.mean((B > R + 0.06) & (B > 0.32)))
+    oscuro_tormenta = float(np.mean(bright < 0.23))
+    asfalto_inf = float(np.mean((np.max(inf, axis=2) < 0.32) & ((np.max(inf, axis=2) - np.min(inf, axis=2)) < 0.15)))
 
-    if precip > 0.3 or (oscurecimiento > 0.50 and frac_foco_llama < 0.01):
-        clases["lluvia"] = 0.80
-        clases["limpio"] = 0.08
-    elif frac_foco_llama > 0.008 or (frac_velo_calido > 0.22 and 0.09 <= std_sup <= 0.38):
-        # Humo real con tono cálido de combustión o foco de fuego
-        score_humo = min(0.90, 0.62 + frac_velo_calido * 0.5 + frac_foco_llama * 2.0)
-        clases["humo"] = score_humo
-        clases["neblina"] = 0.08
-        clases["limpio"] = max(0.04, 0.86 - score_humo)
-    elif frac_velo > 0.32 and frac_velo_frio >= frac_velo_calido and grad_x < 0.045:
-        # Neblina natural blanca/fría y homogénea (independiente de si el usuario olvidó subir la humedad)
-        score_neb = min(0.88, 0.60 + frac_velo_frio * 0.45)
-        clases["neblina"] = score_neb
-        clases["humo"] = 0.06
-        clases["limpio"] = max(0.06, 0.86 - score_neb)
-    elif frac_cielo_azul > 0.22 and frac_velo < 0.25:
-        clases["limpio"] = 0.88
+    # Cálculo continuo de probabilidades
+    s_humo = 0.04
+    if frac_llama > 0.004:
+        s_humo += min(0.75, frac_llama * 22.0)
+    # El humo tiene rango_pluma alto (nube concentrada en parte del cielo) + turbulencia de volutas
+    if (frac_velo > 0.18 or frac_humo_gris_denso > 0.22) and (rango_pluma > 0.24 or turbulencia_local > 0.028 or frac_velo_calido > 0.10):
+        s_humo += (frac_velo * 0.75) + (rango_pluma * 0.85) + (frac_velo_calido * 0.65) + (frac_humo_gris_denso * 0.45)
 
-    return clases
+    # La neblina cubre de forma homogénea (rango_pluma bajo, turbulencia baja, tono frío B >= R)
+    s_neblina = 0.04
+    if frac_velo > 0.28 and frac_llama < 0.003:
+        homogeneidad = max(0.0, 1.0 - (rango_pluma * 2.2))
+        ratio_frio = frac_velo_frio / (frac_velo + 1e-5)
+        if homogeneidad > 0.35 and ratio_frio > 0.48 and turbulencia_local < 0.032:
+            s_neblina += (frac_velo * 0.95) + (homogeneidad * 0.55)
+
+    s_lluvia = 0.04 + (0.75 if (oscuro_tormenta > 0.46 and frac_llama < 0.003) else 0.0)
+    s_trafico = 0.04 + (asfalto_inf * 0.55 if (frac_velo > 0.10 and frac_azul < 0.25) else 0.0)
+    s_agua = 0.03
+    s_limpio = 0.10 + (frac_azul * 1.15) + (0.55 if (frac_velo < 0.18 and frac_llama < 0.003 and oscuro_tormenta < 0.35) else 0.0)
+
+    raw = {
+        "limpio": s_limpio,
+        "humo": s_humo,
+        "neblina": s_neblina,
+        "agua_riego": s_agua,
+        "lluvia": s_lluvia,
+        "trafico": s_trafico
+    }
+    tot = sum(raw.values())
+    return {k: v / tot for k, v in raw.items()}
 
 def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     clases_vacias = {"limpio": 0.85, "humo": 0.03, "neblina": 0.05, "agua_riego": 0.02, "lluvia": 0.02, "trafico": 0.03}
@@ -192,18 +193,20 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     dark_full = np.min(imagen_rgb, axis=2)
     densidad_optica = float(np.percentile(dark_full[:corte, :], 80) / 255.0)
 
-    motor_usado = "CLIP ViT-B/32"
-    try:
-        clases = clasificar_clip_http(imagen_rgb)
-    except Exception as e:
-        tag = "Agrega HF_TOKEN en Render" if "NO_TOKEN" in str(e) else "Respaldo Óptico"
-        motor_usado = f"DCP Calibrado ({tag})"
-        clases = clasificar_respaldo_calibrado(imagen_rgb, humedad, precip)
+    probs_fisica = inferencia_fisica_pura_imagen(imagen_rgb)
+    probs_clip = inferencia_clip_remota(imagen_rgb)
 
-    if precip > 0.3:
-        clases["lluvia"] += 0.30
-    if humedad >= 85 and clases["humo"] < 0.60:
-        clases["neblina"] += 0.25
+    if probs_clip is not None:
+        motor_usado = "CLIP ViT-B/32 + Espectro DCP"
+        # 82% red neuronal CLIP pura sobre la imagen + 18% física óptica (sin distorsión de sliders)
+        clases = {k: 0.82 * probs_clip[k] + 0.18 * probs_fisica[k] for k in probs_fisica}
+    else:
+        motor_usado = "Visión Física DCP Multi-Canal"
+        clases = probs_fisica
+
+    # Solo sumar lluvia si el usuario reportó precipitación activa real (> 0.5 mm/h)
+    if precip > 0.5:
+        clases["lluvia"] += 0.25
 
     total_p = sum(clases.values())
     for k in clases:
@@ -216,10 +219,10 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     humo_aditivo = 0.0
     carga_vehicular = clases["trafico"] * 2.5
 
-    if dominante == "humo" and clases["humo"] >= 0.44:
+    if dominante == "humo" and clases["humo"] >= 0.30:
         fenomeno_str = f"🔥 Humo / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
-        factor_optico = 1.65 + (clases["humo"] * 1.4)
-        humo_aditivo = 45.0 + (clases["humo"] * 75.0) + (densidad_optica * 20.0)
+        factor_optico = 1.85 + (clases["humo"] * 1.6)
+        humo_aditivo = 52.0 + (clases["humo"] * 90.0) + (densidad_optica * 20.0)
     elif dominante == "agua_riego":
         fenomeno_str = f"💦 Riego / Aspersión de Agua Detectada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.92
@@ -231,14 +234,14 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
         factor_optico = 0.80
     elif dominante == "trafico":
         fenomeno_str = f"🚗💨 Tráfico Denso / Humo Vehicular ({motor_usado}: {confianza:.1f}%)"
-        factor_optico = 1.25
-        humo_aditivo = 18.0 + (clases["trafico"] * 35.0)
+        factor_optico = 1.30
+        humo_aditivo = 22.0 + (clases["trafico"] * 40.0)
     else:
         fenomeno_str = f"☀️ Atmósfera Limpia / Sin Humo ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.0
 
-    no2_est = (8.0 + carga_vehicular * 32.0 + clases["humo"] * 24.0) / (vel_viento + 0.65)
-    co_est = (0.28 + carga_vehicular * 1.25 + clases["humo"] * 1.45) / (vel_viento + 0.65)
+    no2_est = (8.0 + carga_vehicular * 32.0 + clases["humo"] * 28.0) / (vel_viento + 0.65)
+    co_est = (0.28 + carga_vehicular * 1.25 + clases["humo"] * 1.65) / (vel_viento + 0.65)
 
     detalle = (
         f"IA Visual → Limpio: {clases['limpio']*100:.0f}% | Humo: {clases['humo']*100:.0f}% | "
@@ -249,6 +252,9 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     mapa_b64 = generar_mapa_calor_b64(dark_full, corte)
     return mapa_b64, fenomeno_str, factor_optico, humo_aditivo, no2_est, co_est, detalle, clases, confianza
 
+# ==============================================================================
+# 3. MOTOR DE INFERENCIA METEOROLÓGICA + NOWCASTING (ABANCAY)
+# ==============================================================================
 def calcular_core(
     ubicacion, hemisferio, norma_clave, modo, imagen_rgb, temp, humedad, precip, vel_viento, dir_viento,
     hora, mes, amplitud_24h, horas_secas, pm25_actual, pm25_3h_antes
@@ -331,6 +337,9 @@ def calcular_core(
         }
     }
 
+# ==============================================================================
+# 4. API REST + INTERFAZ WEB COMPLETA (CLIMA EN VIVO + VISIÓN AUTÓNOMA)
+# ==============================================================================
 app = FastAPI(title="AIREAI Cerebro Real API")
 app.add_middleware(
     CORSMiddleware,
@@ -341,7 +350,7 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "hf_token_configurado": bool(HF_TOKEN)}
+    return {"status": "ok", "clip_activo": bool(HF_TOKEN)}
 
 @app.post("/analizar_tiempo_real")
 async def analizar_tiempo_real(
@@ -384,9 +393,9 @@ async def analizar_tiempo_real(
 
 @app.get("/", response_class=HTMLResponse)
 def web_gradio_style():
-    token_badge = "● CLIP ViT-B/32 Activo + LightGBM" if HF_TOKEN else "⚠️ Modo Respaldo (Agrega HF_TOKEN en Render)"
-    badge_bg = "#dcfce7" if HF_TOKEN else "#fef3c7"
-    badge_fg = "#166534" if HF_TOKEN else "#92400e"
+    token_badge = "● CLIP ViT-B/32 + Física DCP + LightGBM" if HF_TOKEN else "● Visión Física DCP + LightGBM (Agrega HF_TOKEN para CLIP)"
+    badge_bg = "#dcfce7" if HF_TOKEN else "#e0f2fe"
+    badge_fg = "#166534" if HF_TOKEN else "#0369a1"
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -405,11 +414,12 @@ def web_gradio_style():
   input, select {{ width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; font-size: 14px; }}
   .row2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
   .row3 {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }}
-  .btn {{ width: 100%; border: none; padding: 12px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 13px; }}
-  .btn-orange {{ background: #f97316; color: #fff; font-size: 15px; }}
+  .btn {{ width: 100%; border: none; padding: 11px 8px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 12px; }}
+  .btn-orange {{ background: #f97316; color: #fff; font-size: 15px; padding: 13px; }}
   .btn-blue {{ background: #0284c7; color: #fff; }}
   .btn-green {{ background: #16a34a; color: #fff; }}
   .btn-red {{ background: #dc2626; color: #fff; }}
+  .btn-sat {{ background: #0f172a; color: #38bdf8; border: 1px solid #38bdf8; margin-top: 6px; }}
   .cam-box {{ background: #0f172a; border-radius: 12px; overflow: hidden; position: relative; min-height: 220px; display: flex; align-items: center; justify-content: center; margin-top: 8px; }}
   video, #preview {{ width: 100%; max-height: 280px; object-fit: cover; display: none; }}
   .cam-placeholder {{ color: #94a3b8; font-size: 13px; text-align: center; padding: 20px; }}
@@ -418,6 +428,7 @@ def web_gradio_style():
   .bar-lbl {{ display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; margin-bottom: 2px; }}
   .bar-bg {{ background: #1e293b; height: 8px; border-radius: 6px; overflow: hidden; }}
   .bar-fill {{ height: 100%; border-radius: 6px; transition: width 0.3s; }}
+  details summary {{ cursor: pointer; font-size: 12px; font-weight: 700; color: #0284c7; margin-top: 8px; }}
 </style>
 </head>
 <body>
@@ -430,9 +441,10 @@ def web_gradio_style():
   <div class="grid">
     <div>
       <div class="card">
-        <div style="font-weight:800;font-size:14px;color:#0f172a;margin-bottom:4px;">📷 Cámara en Tiempo Real o Subida de Evidencia</div>
+        <div style="font-weight:800;font-size:14px;color:#0f172a;margin-bottom:4px;">📷 Visión Artificial en Tiempo Real o Fotografía</div>
+        <div style="font-size:11px;color:#64748b;margin-bottom:6px;">La IA evalúa la foto directamente sin que tengas que ajustar números manualmente.</div>
         <div class="cam-box">
-          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o selecciona una imagen de tu dispositivo</div>
+          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o sube una foto de incendio, neblina, tráfico o cielo</div>
           <video id="video" autoplay playsinline></video>
           <img id="preview" alt="Captura">
           <canvas id="canvas" style="display:none;"></canvas>
@@ -440,11 +452,11 @@ def web_gradio_style():
 
         <div class="row3">
           <button type="button" class="btn btn-blue" onclick="iniciarCamara()">🎥 Cámara</button>
-          <button type="button" class="btn btn-green" onclick="capturarFoto()">📸 Foto</button>
+          <button type="button" class="btn btn-green" onclick="capturarFoto()">📸 Tomar Foto</button>
           <button type="button" id="btn-live" class="btn btn-red" onclick="toggleTiempoReal()">🔴 En Vivo: OFF</button>
         </div>
 
-        <label>O subir archivo / tomar foto desde galería:</label>
+        <label>Subir foto desde galería o archivo:</label>
         <input type="file" id="imagen" accept="image/*" onchange="cargarArchivo(event)">
       </div>
 
@@ -453,15 +465,21 @@ def web_gradio_style():
           <div><label>Ciudad / Estación</label><input id="ubicacion" value="Abancay, Apurímac"></div>
           <div><label>Norma Internacional</label><select id="norma"><option value="OMS">OMS (15 µg/m³)</option><option value="UE">Unión Europea (25 µg/m³)</option><option value="EPA">EPA EE.UU. (35 µg/m³)</option><option value="MINAM">MINAM Perú (50 µg/m³)</option></select></div>
         </div>
-        <div class="row2">
-          <div><label>Modo del Modelo</label><select id="modo"><option value="virtual">Sensor Virtual + Visión</option><option value="hibrido">Híbrido Nowcasting</option></select></div>
-          <div><label>Temperatura (°C)</label><input type="number" id="temp" value="18.0" step="0.1"></div>
-        </div>
-        <div class="row3">
-          <div><label>Humedad (%)</label><input type="number" id="humedad" value="55"></div>
-          <div><label>Lluvia (mm/h)</label><input type="number" id="precip" value="0.0" step="0.1"></div>
-          <div><label>Viento (m/s)</label><input type="number" id="viento" value="1.2" step="0.1"></div>
-        </div>
+        <button type="button" class="btn btn-sat" id="btn-clima" onclick="sincronizarClimaReal()">🛰️ Sincronizar Clima Real Automático (GPS / Abancay)</button>
+        <div id="clima-info" style="font-size:11px;color:#16a34a;margin-top:5px;font-weight:600;"></div>
+
+        <details>
+          <summary>⚙️ Parámetros Meteorológicos y Modelo (Automáticos / Editables)</summary>
+          <div class="row2">
+            <div><label>Modo del Modelo</label><select id="modo"><option value="virtual">Sensor Virtual + Visión</option><option value="hibrido">Híbrido Nowcasting</option></select></div>
+            <div><label>Temperatura (°C)</label><input type="number" id="temp" value="18.0" step="0.1"></div>
+          </div>
+          <div class="row3">
+            <div><label>Humedad (%)</label><input type="number" id="humedad" value="55"></div>
+            <div><label>Lluvia (mm/h)</label><input type="number" id="precip" value="0.0" step="0.1"></div>
+            <div><label>Viento (m/s)</label><input type="number" id="viento" value="1.2" step="0.1"></div>
+          </div>
+        </details>
         <br>
         <button type="button" class="btn btn-orange" onclick="analizar()">⚡ Ejecutar Diagnóstico Integral</button>
       </div>
@@ -469,7 +487,7 @@ def web_gradio_style():
 
     <div>
       <div id="salida" class="res-dark">
-        <div style="font-size:15px;color:#94a3b8;">Activa la cámara, toma una foto o sube una imagen para evaluar PM2.5, NO₂, CO y clasificación visual.</div>
+        <div style="font-size:15px;color:#94a3b8;">Sube una foto o activa la cámara en vivo para diagnosticar calidad del aire, PM2.5, NO₂, CO y fenómenos visuales.</div>
       </div>
 
       <div class="card" style="margin-top:14px;">
@@ -489,173 +507,13 @@ let blobActual = null;
 let intervaloLive = null;
 let ocupado = false;
 
-function comprimirImagen(fileOrBlob, maxDim = 640) {{
-  return new Promise((resolve) => {{
-    const img = new Image();
-    const url = URL.createObjectURL(fileOrBlob);
-    img.onload = () => {{
-      URL.revokeObjectURL(url);
-      let w = img.width, h = img.height;
-      if (w > maxDim || h > maxDim) {{
-        if (w > h) {{ h = Math.round(h * maxDim / w); w = maxDim; }}
-        else {{ w = Math.round(w * maxDim / h); h = maxDim; }}
-      }}
-      const c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      c.getContext("2d").drawImage(img, 0, 0, w, h);
-      c.toBlob((b) => resolve(b || fileOrBlob), "image/jpeg", 0.82);
-    }};
-    img.onerror = () => resolve(fileOrBlob);
-    img.src = url;
-  }});
-}}
-
-async function iniciarCamara(){{
+async function sincronizarClimaReal(lat = -13.6339, lon = -72.8814, nombre = "Abancay, Apurímac") {{
+  const info = document.getElementById("clima-info");
+  info.innerText = "🛰️ Obteniendo telemetría meteorológica en vivo...";
   try {{
-    if(stream) stream.getTracks().forEach(t => t.stop());
-    stream = await navigator.mediaDevices.getUserMedia({{ video: {{ facingMode: "environment" }}, audio: false }});
-    const v = document.getElementById("video");
-    v.srcObject = stream;
-    v.style.display = "block";
-    document.getElementById("preview").style.display = "none";
-    document.getElementById("cam-placeholder").style.display = "none";
-  }} catch (e) {{
-    alert("No se pudo abrir la cámara en vivo (" + e.message + "). Usa 'Seleccionar archivo'.");
-  }}
-}}
-
-function capturarBlobDeVideo(){{
-  return new Promise((resolve) => {{
-    const v = document.getElementById("video");
-    if(!stream || v.videoWidth === 0) return resolve(null);
-    let w = v.videoWidth, h = v.videoHeight;
-    if (w > 640) {{ h = Math.round(h * 640 / w); w = 640; }}
-    const c = document.getElementById("canvas");
-    c.width = w; c.height = h;
-    c.getContext("2d").drawImage(v, 0, 0, w, h);
-    c.toBlob((blob) => resolve(blob), "image/jpeg", 0.82);
-  }});
-}}
-
-async function capturarFoto(){{
-  if(!stream){{
-    await iniciarCamara();
-    setTimeout(capturarFoto, 600);
-    return;
-  }}
-  const blob = await capturarBlobDeVideo();
-  if(!blob) return;
-  blobActual = blob;
-  const prev = document.getElementById("preview");
-  prev.src = URL.createObjectURL(blob);
-  prev.style.display = "block";
-  document.getElementById("video").style.display = "none";
-  if(intervaloLive) toggleTiempoReal();
-  analizar();
-}}
-
-async function cargarArchivo(e){{
-  const f = e.target.files[0];
-  if(!f) return;
-  const comprimida = await comprimirImagen(f, 640);
-  blobActual = comprimida;
-  const prev = document.getElementById("preview");
-  prev.src = URL.createObjectURL(comprimida);
-  prev.style.display = "block";
-  document.getElementById("video").style.display = "none";
-  document.getElementById("cam-placeholder").style.display = "none";
-  analizar();
-}}
-
-async function toggleTiempoReal(){{
-  const btn = document.getElementById("btn-live");
-  if(intervaloLive){{
-    clearInterval(intervaloLive);
-    intervaloLive = null;
-    btn.innerText = "🔴 En Vivo: OFF";
-    btn.style.background = "#dc2626";
-  }} else {{
-    if(!stream) await iniciarCamara();
-    btn.innerText = "🟢 En Vivo: ON";
-    btn.style.background = "#15803d";
-    intervaloLive = setInterval(async () => {{
-      if(ocupado) return;
-      const b = await capturarBlobDeVideo();
-      if(b){{
-        blobActual = b;
-        analizar(true);
-      }}
-    }}, 2500);
-  }}
-}}
-
-function barra(nombre, valor, color){{
-  return `<div class="bar-row">
-    <div class="bar-lbl"><span>${{nombre}}</span><span>${{valor}}%</span></div>
-    <div class="bar-bg"><div class="bar-fill" style="width:${{valor}}%;background:${{color}};"></div></div>
-  </div>`;
-}}
-
-async function analizar(silencioso = false){{
-  if(ocupado) return;
-  ocupado = true;
-  try {{
-    const fd = new FormData();
-    fd.append("ubicacion", document.getElementById("ubicacion").value);
-    fd.append("norma", document.getElementById("norma").value);
-    fd.append("modo", document.getElementById("modo").value);
-    fd.append("temp", document.getElementById("temp").value);
-    fd.append("humedad", document.getElementById("humedad").value);
-    fd.append("precip", document.getElementById("precip").value);
-    fd.append("viento", document.getElementById("viento").value);
-    if(blobActual) fd.append("imagen", blobActual, "captura.jpg");
-
-    if(!silencioso){{
-      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando escena con IA Ambiental...</div>";
-    }}
-
-    const r = await fetch("/analizar_tiempo_real", {{method:"POST", body:fd}});
-    const texto = await r.text();
-    if(!texto) throw new Error("El servidor se está reiniciando. Intenta en 5 segundos.");
-    let d;
-    try {{ d = JSON.parse(texto); }} catch(_) {{ throw new Error("Respuesta no válida: " + texto.slice(0, 120)); }}
-    if(!r.ok || d.error) throw new Error(d.error || ("HTTP " + r.status));
-
-    const p = d.probabilidades || {{}};
-    document.getElementById("salida").style.borderLeftColor = d.color;
-    document.getElementById("salida").innerHTML = `
-      <div style="font-size:44px;font-weight:800;color:${{d.color}};line-height:1;">${{d.pm25}} <span style="font-size:16px;color:#cbd5e1;">µg/m³ PM2.5</span></div>
-      <div style="font-size:16px;font-weight:700;margin:8px 0;">${{d.estado}}</div>
-      <p style="color:#cbd5e1;font-size:13px;margin:6px 0 12px;">${{d.recomendacion}}</p>
-      <div style="background:#1e293b;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:13px;">
-        <b>NO₂:</b> ${{d.no2}} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${{d.co}} mg/m³ &nbsp;|&nbsp; <b>Confianza Visual:</b> ${{d.exactitud}}%
-      </div>
-      <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${{d.escena}}</div>
-      ${{barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}}
-      ${{barra("🚗💨 Tráfico Vehicular", p.trafico || 0, "#f97316")}}
-      ${{barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}}
-      ${{barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}}
-      ${{barra("🌧️ Lluvia / Nubes", p.lluvia || 0, "#3b82f6")}}
-      ${{barra("☀️ Atmósfera Limpia", p.limpio || 0, "#22c55e")}}
-      <div style="font-size:11px;color:#64748b;margin-top:10px;">Motor: ${{d.detalle_modelo}}</div>
-    `;
-
-    if(d.mapa_b64){{
-      const img = document.getElementById("mapa");
-      img.src = "data:image/jpeg;base64," + d.mapa_b64;
-      img.style.display = "block";
-      document.getElementById("mapa-txt").style.display = "none";
-    }}
-  }} catch (err) {{
-    if(!silencioso) document.getElementById("salida").innerHTML = "<div style='color:#f87171;font-weight:700;'>⚠️ " + err.message + "</div>";
-  }} finally {{
-    ocupado = false;
-  }}
-}}
-</script>
-</body></html>"""
-
-if __name__ == "__main__":
-    import uvicorn
-    port = int(os.environ.get("PORT", 10000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${{lat}}&longitude=${{lon}}&current=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m&wind_speed_unit=ms`;
+    const r = await fetch(url);
+    const d = await r.json();
+    if(d.current){{
+      document.getElementById("temp").value = d.current.temperature_2m;
+      document.getElementBy
