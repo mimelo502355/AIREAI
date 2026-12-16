@@ -115,7 +115,7 @@ def inferencia_gemini_vision(pil_img, prompt):
         nombre = m.get("name", "")
         metodos = m.get("supportedGenerationMethods", [])
         if "generateContent" in metodos and "gemini" in nombre.lower():
-            if not any(x in nombre.lower() for x in ["embedding", "aqa", "imagen", "veo", "tts", "robotics", "computer-use"]):
+            if not any(x in nombre.lower() for x in ["embedding", "aqa", "imagen", "image", "veo", "tts", "robotics", "computer-use"]):
                 candidatos.append(nombre)
 
     candidatos.sort(key=lambda n: (0 if "flash" in n else 1, n))
