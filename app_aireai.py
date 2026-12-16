@@ -1,6 +1,5 @@
 import os
 import io
-import gc
 import base64
 import joblib
 import numpy as np
@@ -8,9 +7,9 @@ from PIL import Image
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastembed import ImageEmbedding, TextEmbedding
+from huggingface_hub import InferenceClient
 
-# 1. Cargar modelos reales entrenados en Abancay
+# 1. Cargar modelos reales entrenados en Abancay (~45 MB RAM)
 RUTA_BASE = "/content/drive/MyDrive/funda" if os.path.exists("/content/drive/MyDrive/funda") else "."
 art_virtual = joblib.load(f"{RUTA_BASE}/modelo_aireai_sensor_virtual.pkl")
 art_nowcast = joblib.load(f"{RUTA_BASE}/modelo_aireai_hibrido_nowcasting.pkl")
@@ -19,6 +18,11 @@ modelo_virtual = art_virtual["modelo"]
 features_virtual = art_virtual["features"]
 modelo_nowcast = art_nowcast["modelo"]
 features_nowcast = art_nowcast["features"]
+
+# 2. Cliente CLIP en GPU remota (0 MB RAM en Render)
+HF_TOKEN = os.environ.get("HF_TOKEN", None)
+hf_client = InferenceClient(token=HF_TOKEN)
+CLIP_ID = "openai/clip-vit-base-patch32"
 
 PROMPTS_POR_CLASE = {
     "limpio": [
@@ -48,21 +52,11 @@ PROMPTS_POR_CLASE = {
 }
 
 TEXTOS_PLANOS = []
-MAPA_INDICES = []
+MAPA_CLASE = {}
 for clase, lista_txt in PROMPTS_POR_CLASE.items():
     for t in lista_txt:
         TEXTOS_PLANOS.append(t)
-        MAPA_INDICES.append(clase)
-
-# 2. Vectorizar texto y liberar RAM inmediatamente
-txt_model = TextEmbedding(model_name="Qdrant/clip-ViT-B-32-text")
-TEXT_EMBEDS = np.array(list(txt_model.embed(TEXTOS_PLANOS)), dtype=np.float32)
-del txt_model
-gc.collect()
-
-# 3. Cargar codificador visual CLIP
-img_model = ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision")
-gc.collect()
+        MAPA_CLASE[t] = clase
 
 ESTANDARES_GLOBALES = {
     "OMS": {"nombre": "OMS (Guía Global 2021 - 15 µg/m³)", "pm25": 15.0, "no2": 25.0, "co": 4.0},
@@ -93,6 +87,27 @@ def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     else:
         return f"🔴 PELIGROSA (Supera límite {limite_norma:.0f} µg/m³)", "#dc2626", "Episodio crítico de contaminación atmosférica. Uso recomendado de mascarilla."
 
+def clasificar_clip_remoto(imagen_rgb):
+    # Comprimir a 336px JPEG para envío ultra rápido (< 0.2s)
+    pil = Image.fromarray(imagen_rgb)
+    pil.thumbnail((336, 336))
+    buf = io.BytesIO()
+    pil.save(buf, format="JPEG", quality=85)
+    img_bytes = buf.getvalue()
+
+    res = hf_client.zero_shot_image_classification(
+        image=img_bytes,
+        candidate_labels=TEXTOS_PLANOS,
+        model=CLIP_ID
+    )
+    clases = {k: 0.0 for k in PROMPTS_POR_CLASE.keys()}
+    for item in res:
+        lbl = item["label"] if isinstance(item, dict) else item.label
+        sc = item["score"] if isinstance(item, dict) else item.score
+        if lbl in MAPA_CLASE:
+            clases[MAPA_CLASE[lbl]] += float(sc)
+    return clases
+
 def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     clases_vacias = {"limpio": 0.85, "humo": 0.03, "neblina": 0.05, "agua_riego": 0.02, "lluvia": 0.02, "trafico": 0.03}
     if imagen_rgb is None:
@@ -102,15 +117,26 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
         co_est = (0.45 * factor_trafico) / (vel_viento + 0.6)
         return None, "Sin cámara activa", 1.0, 0.0, no2_est, co_est, "Operando mediante inferencia meteorológica.", clases_vacias, 90.0
 
-    pil_img = Image.fromarray(imagen_rgb)
-    img_emb = np.array(list(img_model.embed([pil_img]))[0], dtype=np.float32)
-    logits = (TEXT_EMBEDS @ img_emb) * 100.0
-    exp_l = np.exp(logits - np.max(logits))
-    probs_raw = exp_l / exp_l.sum()
+    h, w, _ = imagen_rgb.shape
+    corte = int(h * 0.62)
+    dark_full = np.min(imagen_rgb, axis=2)
+    densidad_optica = float(np.percentile(dark_full[:corte, :], 80) / 255.0)
 
-    clases = {k: 0.0 for k in PROMPTS_POR_CLASE.keys()}
-    for idx, prob in enumerate(probs_raw):
-        clases[MAPA_INDICES[idx]] += float(prob)
+    motor_usado = "CLIP ViT-B/32"
+    try:
+        clases = clasificar_clip_remoto(imagen_rgb)
+    except Exception as e:
+        # Respaldo óptico-espectral si no hay HF_TOKEN o red saturada
+        motor_usado = "DCP + Espectro Local"
+        rgb_norm = imagen_rgb.astype(np.float32) / 255.0
+        sat = np.mean(np.max(rgb_norm, axis=2) - np.min(rgb_norm, axis=2))
+        clases = {k: 0.03 for k in PROMPTS_POR_CLASE.keys()}
+        if sat < 0.22 and densidad_optica > 0.28:
+            clases["humo"] = 0.72
+        elif humedad >= 85:
+            clases["neblina"] = 0.74
+        else:
+            clases["limpio"] = 0.80
 
     if precip > 0.3:
         clases["lluvia"] += 0.30
@@ -121,11 +147,6 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     for k in clases:
         clases[k] /= total_p
 
-    h, w, _ = imagen_rgb.shape
-    corte = int(h * 0.62)
-    dark_full = np.min(imagen_rgb, axis=2)
-    densidad_optica = float(np.percentile(dark_full[:corte, :], 80) / 255.0)
-
     dominante = max(clases, key=clases.get)
     confianza = clases[dominante] * 100.0
 
@@ -133,28 +154,28 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     humo_aditivo = 0.0
     carga_vehicular = clases["trafico"] * 2.5
 
-    if dominante == "humo" and clases["humo"] >= 0.40:
-        fenomeno_str = f"🔥 Humo / Combustión Detectada (IA Visual: {confianza:.1f}%)"
+    if dominante == "humo" and clases["humo"] >= 0.35:
+        fenomeno_str = f"🔥 Humo / Combustión Detectada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.35 + (clases["humo"] * 1.1)
         humo_aditivo = 25.0 + (clases["humo"] * 50.0) + (densidad_optica * 15.0)
     elif dominante == "agua_riego":
-        fenomeno_str = f"💦 Riego / Aspersión de Agua Detectada (IA Visual: {confianza:.1f}%)"
+        fenomeno_str = f"💦 Riego / Aspersión de Agua Detectada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.92
         humo_aditivo = 0.0
     elif dominante == "neblina":
-        fenomeno_str = f"🌫️ Neblina Húmeda Natural (IA Visual: {confianza:.1f}%)"
+        fenomeno_str = f"🌫️ Neblina Húmeda Natural ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.02
         humo_aditivo = 0.0
     elif dominante == "lluvia":
-        fenomeno_str = f"🌧️ Nubosidad / Lluvia Inminente (IA Visual: {confianza:.1f}%)"
+        fenomeno_str = f"🌧️ Nubosidad / Lluvia Inminente ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.80
         humo_aditivo = 0.0
     elif dominante == "trafico":
-        fenomeno_str = f"🚗💨 Tráfico Denso / Humo Vehicular (IA Visual: {confianza:.1f}%)"
+        fenomeno_str = f"🚗💨 Tráfico Denso / Humo Vehicular ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.20
         humo_aditivo = 15.0 + (clases["trafico"] * 30.0)
     else:
-        fenomeno_str = f"☀️ Atmósfera Limpia y Despejada (IA Visual: {confianza:.1f}%)"
+        fenomeno_str = f"☀️ Atmósfera Limpia y Despejada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.0
         humo_aditivo = 0.0
 
