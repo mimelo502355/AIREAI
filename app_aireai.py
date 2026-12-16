@@ -26,17 +26,13 @@ features_nowcast = art_nowcast["features"]
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 SIGLIP_URL = "https://router.huggingface.co/hf-inference/models/google/siglip-so400m-patch14-384"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-GROQ_VISION_MODELS = [
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct"
-]
-
 ETIQUETAS_VISION = {
-    "a wildfire, forest fire, burning grass or thick smoke plume rising from fire": "humo",
+    "a wildfire, forest fire, industrial smokestack, dense smog or thick smoke plume": "humo",
     "exhaust smoke or fumes coming out of a car, bus or truck tailpipe on a road": "trafico",
     "natural white morning fog, damp mist or low clouds covering green mountains with zero fire": "neblina",
     "water sprinkler, hose or fountain spraying clean water mist on plants": "agua_riego",
@@ -85,7 +81,7 @@ def imagen_a_b64(pil_img, max_size=512):
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 def obtener_modelos_groq_activos():
-    """Consulta el catálogo vivo de Groq para usar siempre los modelos vigentes."""
+    """Filtra UNICAMENTE modelos multimodales (que aceptan imagenes) en Groq."""
     req = urllib.request.Request(
         "https://api.groq.com/openai/v1/models",
         headers={
@@ -97,86 +93,124 @@ def obtener_modelos_groq_activos():
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     ids = [m["id"] for m in data.get("data", []) if "id" in m]
-    # Priorizar modelos multimodales / vision / llama-4 / qwen / gemma
-    prioritarios = [
+    multimodales = [
         m for m in ids
         if any(k in m.lower() for k in ["vision", "llama-4", "scout", "maverick", "vl", "pixtral", "gemma-3"])
         and "guard" not in m.lower()
     ]
-    return prioritarios if prioritarios else ids[:4]
+    return multimodales
+
+def inferencia_gemini_vision(pil_img, prompt):
+    """Motor alternativo gratuito de vision multimodal (Google Gemini Flash)."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Falta GEMINI_API_KEY")
+    img_b64 = imagen_a_b64(pil_img, 512)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    body = json.dumps({
+        "contents": [{
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
+            ]
+        }],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 250}
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    ini, fin = txt.find("{"), txt.rfind("}") + 1
+    parsed = json.loads(txt[ini:fin])
+    clases = {
+        "humo": float(parsed.get("humo", 0.0)),
+        "trafico": float(parsed.get("trafico", 0.0)),
+        "neblina": float(parsed.get("neblina", 0.0)),
+        "agua_riego": float(parsed.get("agua_riego", 0.0)),
+        "lluvia": float(parsed.get("lluvia", 0.0)),
+        "limpio": float(parsed.get("limpio", 0.0)),
+    }
+    obs = "[Gemini-2.5-Flash] " + str(parsed.get("observacion", ""))
+    return clases, obs
 
 def inferencia_vlm_groq(pil_img):
-    if not GROQ_API_KEY:
-        raise RuntimeError("Falta GROQ_API_KEY")
-
-    img_b64 = imagen_a_b64(pil_img, 512)
     prompt = (
-        "Eres un sensor optico experto en calidad del aire. Observa toda la imagen (incluyendo autos, tubos de escape, cerros, cielo y suelo) "
-        "y clasifica la escena en estas 6 categorias exactas:\n"
-        "- humo: humo de incendio forestal, quema de basura/pastizales, fogata o humo industrial.\n"
+        "Eres un sensor optico experto en calidad del aire. Observa toda la imagen (incluyendo chimeneas industriales, "
+        "smog urbano, incendios, autos, tubos de escape, cerros, cielo y suelo) y clasifica en estas 6 categorias:\n"
+        "- humo: humo de incendio forestal, quema, smog industrial denso o chimeneas emitiendo humo.\n"
         "- trafico: humo o gases saliendo del tubo de escape de un auto, bus o camion, o congestion vehicular.\n"
-        "- neblina: neblina natural humeda, bruma de cerro o nubes bajas limpias sin fuego ni escape.\n"
+        "- neblina: neblina natural humeda limpia sobre vegetacion o montanas sin fabricas ni fuego.\n"
         "- agua_riego: aspersor, manguera, fuente o vapor de agua limpia.\n"
         "- lluvia: nubes oscuras de tormenta o lluvia.\n"
-        "- limpio: cielo despejado, paisaje limpio o interior sin humo ni emisiones.\n\n"
+        "- limpio: cielo azul despejado, paisaje limpio o interior sin humo ni smog.\n\n"
         "Devuelve SOLO un objeto JSON valido sin markdown, donde los valores sumen 1.0:\n"
         '{"humo":0.0,"trafico":0.0,"neblina":0.0,"agua_riego":0.0,"lluvia":0.0,"limpio":0.0,"observacion":"descripcion corta en espanol"}'
     )
 
-    modelos_disponibles = obtener_modelos_groq_activos()
-    ultimo_error = "Sin modelos multimodales en Groq"
+    ultimo_error = "Sin API Key multimodal"
 
-    for modelo_id in modelos_disponibles:
+    if GROQ_API_KEY:
+        img_b64 = imagen_a_b64(pil_img, 512)
         try:
-            body = json.dumps({
-                "model": modelo_id,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
-                    ]
-                }],
-                "temperature": 0.1,
-                "max_tokens": 220
-            }).encode("utf-8")
+            modelos_disponibles = obtener_modelos_groq_activos()
+        except Exception as e:
+            modelos_disponibles = []
+            ultimo_error = f"Error catalogo Groq: {str(e)[:60]}"
 
-            req = urllib.request.Request(
-                GROQ_URL,
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "AIREAI-Monitor/2.0"
-                },
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+        if not modelos_disponibles and "Error" not in ultimo_error:
+            ultimo_error = "Groq sin modelos vision activos"
 
-            txt = data["choices"][0]["message"]["content"].strip()
-            ini, fin = txt.find("{"), txt.rfind("}") + 1
-            if ini == -1 or fin <= ini:
-                raise RuntimeError(f"JSON no encontrado: {txt[:60]}")
-            parsed = json.loads(txt[ini:fin])
+        for modelo_id in modelos_disponibles:
+            try:
+                body = json.dumps({
+                    "model": modelo_id,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+                        ]
+                    }],
+                    "temperature": 0.1,
+                    "max_tokens": 220
+                }).encode("utf-8")
 
-            clases = {
-                "humo": float(parsed.get("humo", 0.0)),
-                "trafico": float(parsed.get("trafico", 0.0)),
-                "neblina": float(parsed.get("neblina", 0.0)),
-                "agua_riego": float(parsed.get("agua_riego", 0.0)),
-                "lluvia": float(parsed.get("lluvia", 0.0)),
-                "limpio": float(parsed.get("limpio", 0.0)),
-            }
-            obs = f"[{modelo_id.split('/')[-1]}] " + str(parsed.get("observacion", ""))
-            return clases, obs
-        except urllib.error.HTTPError as he:
-            detalle_err = he.read().decode("utf-8", errors="ignore")
-            ultimo_error = f"{modelo_id} -> HTTP {he.code}: {detalle_err[:70]}"
-        except Exception as ex:
-            ultimo_error = f"{modelo_id} -> {str(ex)[:70]}"
+                req = urllib.request.Request(
+                    GROQ_URL,
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "AIREAI-Monitor/2.0"
+                    },
+                    method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+
+                txt = data["choices"][0]["message"]["content"].strip()
+                ini, fin = txt.find("{"), txt.rfind("}") + 1
+                parsed = json.loads(txt[ini:fin])
+                clases = {
+                    "humo": float(parsed.get("humo", 0.0)),
+                    "trafico": float(parsed.get("trafico", 0.0)),
+                    "neblina": float(parsed.get("neblina", 0.0)),
+                    "agua_riego": float(parsed.get("agua_riego", 0.0)),
+                    "lluvia": float(parsed.get("lluvia", 0.0)),
+                    "limpio": float(parsed.get("limpio", 0.0)),
+                }
+                obs = f"[{modelo_id.split('/')[-1]}] " + str(parsed.get("observacion", ""))
+                return clases, obs
+            except urllib.error.HTTPError as he:
+                detalle_err = he.read().decode("utf-8", errors="ignore")
+                ultimo_error = f"{modelo_id} -> HTTP {he.code}: {detalle_err[:70]}"
+            except Exception as ex:
+                ultimo_error = f"{modelo_id} -> {str(ex)[:70]}"
+
+    if GEMINI_API_KEY:
+        return inferencia_gemini_vision(pil_img, prompt)
 
     raise RuntimeError(ultimo_error)
+
 def llamar_siglip_crop(pil_crop):
     img_b64 = imagen_a_b64(pil_crop, 384)
     payload = json.dumps({
@@ -220,6 +254,7 @@ def inferencia_siglip_multizona(pil_img):
     return combinado
 
 def inferencia_fisica_emergencia(imagen_rgb):
+    """Analizador espectral DCP mejorado (detecta smog industrial, humo y cielo limpio)."""
     h, w, _ = imagen_rgb.shape
     corte = int(h * 0.62)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
@@ -230,21 +265,25 @@ def inferencia_fisica_emergencia(imagen_rgb):
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
     rango_pluma = float(np.percentile(dark, 90) - np.percentile(dark, 20))
-    velo = (dark > 0.36) & (sat < 0.26)
-    frac_velo = float(np.mean(velo))
-    frac_velo_frio = float(np.mean(velo & (B >= R - 0.008)))
+    velo_gris = (dark > 0.25) & (bright < 0.78) & (sat < 0.18)
+    frac_velo = float(np.mean(velo_gris))
+    frac_velo_calido = float(np.mean(velo_gris & (R >= B - 0.005)))
+    frac_velo_frio = float(np.mean(velo_gris & (B > R + 0.015)))
     frac_llama = float(np.mean((full[:, :, 0] > 0.78) & (full[:, :, 1] > 0.32) & (full[:, :, 2] < 0.32)))
     frac_azul = float(np.mean((B > R + 0.06) & (B > 0.32)))
 
-    clases = {"limpio": 0.45, "humo": 0.08, "neblina": 0.12, "agua_riego": 0.05, "lluvia": 0.10, "trafico": 0.20}
-    if frac_llama > 0.004 or (frac_velo > 0.20 and rango_pluma > 0.26):
-        clases["humo"] = 0.72
-        clases["limpio"] = 0.10
-    elif frac_velo > 0.30 and frac_velo_frio > frac_velo * 0.55 and rango_pluma <= 0.26:
-        clases["neblina"] = 0.72
+    clases = {"limpio": 0.15, "humo": 0.10, "neblina": 0.10, "agua_riego": 0.05, "lluvia": 0.10, "trafico": 0.10}
+    if frac_llama > 0.004 or (frac_velo > 0.28 and (rango_pluma > 0.22 or frac_velo_calido > 0.22)):
+        clases["humo"] = 0.74
+        clases["trafico"] = 0.12
+        clases["limpio"] = 0.04
+    elif frac_velo > 0.32 and frac_velo_frio > frac_velo * 0.55:
+        clases["neblina"] = 0.70
         clases["limpio"] = 0.12
-    elif frac_azul > 0.25:
+    elif frac_azul > 0.22:
         clases["limpio"] = 0.85
+    else:
+        clases["limpio"] = 0.65
     return clases
 
 def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
@@ -265,13 +304,13 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     observacion_ia = ""
     clases = None
     motor_usado = ""
-    err_groq = ""
+    err_vlm = ""
 
     try:
         clases, observacion_ia = inferencia_vlm_groq(pil_img)
-        motor_usado = "Llama-4 Vision Multimodal"
+        motor_usado = "Visión Multimodal IA"
     except Exception as e:
-        err_groq = str(e)
+        err_vlm = str(e)
         clases = None
 
     if clases is None:
@@ -282,8 +321,8 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
             clases = None
 
     if clases is None:
-        motivo = err_groq if err_groq else "Sin API Key"
-        motor_usado = f"Respaldo DCP ({motivo})"
+        motivo = err_vlm if err_vlm else "Sin API Key"
+        motor_usado = f"Espectro DCP ({motivo})"
         clases = inferencia_fisica_emergencia(imagen_rgb)
 
     total_p = sum(clases.values()) or 1.0
@@ -298,7 +337,7 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     carga_vehicular = clases["trafico"] * 2.5
 
     if dominante == "humo" and clases["humo"] >= 0.30:
-        fenomeno_str = f"🔥 Humo / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
+        fenomeno_str = f"🔥 Humo / Smog / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.85 + (clases["humo"] * 1.6)
         humo_aditivo = 55.0 + (clases["humo"] * 95.0) + (densidad_optica * 20.0)
     elif dominante == "trafico" and clases["trafico"] >= 0.28:
@@ -433,6 +472,7 @@ def health():
     return {
         "status": "ok",
         "groq_vision_activo": bool(GROQ_API_KEY),
+        "gemini_vision_activo": bool(GEMINI_API_KEY),
         "siglip_hf_activo": bool(HF_TOKEN)
     }
 
@@ -521,7 +561,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="card">
         <div style="font-weight:800;font-size:14px;color:#0f172a;margin-bottom:4px;">📷 Visión Multimodal en Tiempo Real o Fotografía</div>
         <div class="cam-box">
-          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o sube una foto de incendio, humo de carro, neblina o cielo</div>
+          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o sube una foto de incendio, smog, humo de carro, neblina o cielo</div>
           <video id="video" autoplay playsinline></video>
           <img id="preview" alt="Captura">
           <canvas id="canvas" style="display:none;"></canvas>
@@ -733,7 +773,7 @@ async function analizar(silencioso = false){
     if(blobActual) fd.append("imagen", blobActual, "captura.jpg");
 
     if(!silencioso){
-      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando imagen con Llama-4 Vision Multimodal...</div>";
+      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando imagen con IA Multimodal...</div>";
     }
 
     const r = await fetch("/analizar_tiempo_real", {method:"POST", body:fd});
@@ -753,7 +793,7 @@ async function analizar(silencioso = false){
         <b>NO₂:</b> ${d.no2} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${d.co} mg/m³ &nbsp;|&nbsp; <b>Confianza Visual:</b> ${d.exactitud}%
       </div>
       <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${d.escena}</div>
-      ${barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}
+      ${barra("🔥 Humo / Smog / Incendio", p.humo || 0, "#ef4444")}
       ${barra("🚗💨 Humo Vehicular / Tráfico", p.trafico || 0, "#f97316")}
       ${barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}
       ${barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}
@@ -779,14 +819,17 @@ async function analizar(silencioso = false){
 
 @app.get("/", response_class=HTMLResponse)
 def web_gradio_style():
-    if GROQ_API_KEY:
-        token_badge = "● Llama-4 Vision Multimodal + LightGBM"
+    if GEMINI_API_KEY:
+        token_badge = "● Gemini-2.5-Flash + Groq Vision + LightGBM"
+        badge_bg, badge_fg = "#dcfce7", "#166534"
+    elif GROQ_API_KEY:
+        token_badge = "● Visión Multimodal IA + Espectro DCP + LightGBM"
         badge_bg, badge_fg = "#dcfce7", "#166534"
     elif HF_TOKEN:
         token_badge = "● SigLIP-SO400M Multi-Zona + LightGBM"
         badge_bg, badge_fg = "#dcfce7", "#166534"
     else:
-        token_badge = "⚠️ Agrega GROQ_API_KEY o HF_TOKEN en Render"
+        token_badge = "● Espectro DCP + LightGBM (Agrega GEMINI_API_KEY o HF_TOKEN)"
         badge_bg, badge_fg = "#fef3c7", "#92400e"
 
     return (
