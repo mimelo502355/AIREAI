@@ -2,15 +2,16 @@ import os
 import io
 import json
 import base64
+import traceback
 import urllib.request
 import joblib
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-# 1. Cargar modelos reales entrenados en Abancay (~45 MB RAM)
+# 1. Cargar modelos reales entrenados en Abancay
 RUTA_BASE = "/content/drive/MyDrive/funda" if os.path.exists("/content/drive/MyDrive/funda") else "."
 art_virtual = joblib.load(f"{RUTA_BASE}/modelo_aireai_sensor_virtual.pkl")
 art_nowcast = joblib.load(f"{RUTA_BASE}/modelo_aireai_hibrido_nowcasting.pkl")
@@ -25,28 +26,28 @@ CLIP_URL = "https://router.huggingface.co/hf-inference/models/openai/clip-vit-ba
 
 PROMPTS_POR_CLASE = {
     "limpio": [
-        "a clear clean sunny landscape or clean city street with blue sky and high visibility",
-        "fresh green mountains and clear valley with crisp air and no smoke"
+        "a clear sunny outdoor landscape, mountains, trees or clean city street with blue sky",
+        "a clean indoor room, bedroom, office, wall or normal environment with clean air and no smoke"
     ],
     "humo": [
-        "wildfire smoke plume, forest fire burning hills with thick smoke cloud",
-        "burning grass, wildfire flames and rising grey or white smoke plume"
+        "wildfire smoke plume rising from burning forest, hills or dry grass fire",
+        "thick grey or black smoke cloud from fire or burning trash outdoors"
     ],
     "neblina": [
-        "natural morning fog, white mist, or low clouds covering mountains and valleys",
-        "dense humid fog rolling over hills with low visibility"
+        "natural white morning fog, mist or low clouds covering mountains and valleys",
+        "dense humid fog over hills with low visibility and no fire"
     ],
     "agua_riego": [
-        "agricultural sprinkler irrigation spraying water mist over green crops and soil",
-        "water spray, garden hose watering plants, waterfall splash or river water mist"
+        "agricultural sprinkler irrigation spraying water mist over green crops",
+        "water spray, fountain, waterfall mist or garden hose watering plants"
     ],
     "lluvia": [
-        "dark heavy rain clouds, stormy overcast sky about to rain",
+        "dark heavy rain clouds, overcast stormy sky about to rain",
         "rainy weather with wet streets and dark storm clouds"
     ],
     "trafico": [
-        "heavy urban road traffic congestion with cars, buses and black vehicle exhaust smoke",
-        "busy highway with diesel trucks emitting black exhaust fumes"
+        "heavy road traffic congestion with cars, buses and vehicle exhaust fumes",
+        "busy highway with trucks emitting dark diesel exhaust smoke"
     ]
 }
 
@@ -72,7 +73,7 @@ def generar_mapa_calor_b64(dark_full, corte):
     rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
     rgb[max(0, corte-1):min(rgb.shape[0], corte+2), :] = [255, 255, 0]
     buf = io.BytesIO()
-    Image.fromarray(rgb).save(buf, format="JPEG", quality=80)
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=78)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
@@ -88,7 +89,7 @@ def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
 
 def clasificar_clip_http(imagen_rgb):
     if not HF_TOKEN:
-        raise RuntimeError("Falta HF_TOKEN en Render")
+        raise RuntimeError("NO_TOKEN")
     pil = Image.fromarray(imagen_rgb)
     pil.thumbnail((336, 336))
     buf = io.BytesIO()
@@ -109,8 +110,11 @@ def clasificar_clip_http(imagen_rgb):
         },
         method="POST"
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=14) as resp:
         res = json.loads(resp.read().decode("utf-8"))
+
+    if isinstance(res, dict) and "error" in res:
+        raise RuntimeError(res["error"])
 
     clases = {k: 0.0 for k in PROMPTS_POR_CLASE.keys()}
     for item in res:
@@ -120,52 +124,43 @@ def clasificar_clip_http(imagen_rgb):
             clases[MAPA_CLASE[lbl]] += sc
     return clases
 
-def clasificar_fisica_espectral_local(imagen_rgb, humedad, precip):
+def clasificar_respaldo_calibrado(imagen_rgb, humedad, precip):
     """
-    Analizador físico de alta sensibilidad para plumas de humo, incendios, neblina y cielo limpio:
-    1. Dark Channel Prior (DCP) en zona superior (cielo/horizonte).
-    2. Detección de pluma difusa brillante (humo denso iluminado) con baja nitidez (gradiente espacial).
-    3. Detección de tonos cálidos de combustión/fuego (R > G > B con alta luminancia) vs azul atmosférico (B > R).
+    Respaldo físico conservador (anti falsos positivos en interiores o paredes):
+    Exige textura turbulenta real de humo (std de brillo en rango atmosférico) +
+    desaturación de aerosol + contraste entre zona superior (pluma) e inferior (terreno).
     """
     h, w, _ = imagen_rgb.shape
     corte = int(h * 0.62)
-    cielo = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
+    sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
+    inf = imagen_rgb[corte:, :, :].astype(np.float32) / 255.0
 
-    R, G, B = cielo[:, :, 0], cielo[:, :, 1], cielo[:, :, 2]
-    dark = np.min(cielo, axis=2)
-    bright = np.max(cielo, axis=2)
+    R, G, B = sup[:, :, 0], sup[:, :, 1], sup[:, :, 2]
+    dark = np.min(sup, axis=2)
+    bright = np.max(sup, axis=2)
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
-    # Gradiente espacial (nitidez): el humo/neblina borra los bordes del horizonte
-    gx = np.abs(np.diff(bright, axis=1)).mean()
-    gy = np.abs(np.diff(bright, axis=0)).mean()
-    nitidez = gx + gy
+    # Una pared lisa tiene varianza muy baja (<0.08); un incendio tiene nubes turbulentas (0.12 - 0.32)
+    std_sup = float(np.std(bright))
+    frac_aerosol_gris = float(np.mean((dark > 0.42) & (sat < 0.24) & (np.abs(R - B) < 0.14)))
+    frac_cielo_azul = float(np.mean((B > R + 0.06) & (B > 0.32)))
+    frac_foco_llama = float(np.mean((R > 0.85) & (G > 0.45) & (B < 0.30)))
+    oscurecimiento = float(np.mean(bright < 0.20))
 
-    # Índices físicos clave
-    frac_bruma_densa = float(np.mean((dark > 0.45) & (sat < 0.35)))
-    frac_cielo_azul = float(np.mean((B > R + 0.06) & (B > 0.35)))
-    frac_fuego_calido = float(np.mean((R > B + 0.12) & (R > 0.55) & (G > 0.25)))
-    oscurecimiento_negro = float(np.mean(bright < 0.22))
+    clases = {"limpio": 0.78, "humo": 0.04, "neblina": 0.06, "agua_riego": 0.03, "lluvia": 0.04, "trafico": 0.05}
 
-    clases = {"limpio": 0.05, "humo": 0.05, "neblina": 0.05, "agua_riego": 0.03, "lluvia": 0.03, "trafico": 0.04}
-
-    if precip > 0.3 or (oscurecimiento_negro > 0.45 and frac_fuego_calido < 0.05):
+    if precip > 0.3 or oscurecimiento > 0.50:
         clases["lluvia"] = 0.78
-    elif frac_fuego_calido > 0.04 or (frac_bruma_densa > 0.32 and nitidez < 0.055 and humedad < 84):
-        # Columna de humo / incendio forestal / quema
-        intensidad_humo = min(0.92, 0.55 + frac_bruma_densa * 0.45 + frac_fuego_calido * 1.2)
-        clases["humo"] = intensidad_humo
-        clases["limpio"] = max(0.03, 1.0 - intensidad_humo - 0.10)
-    elif frac_bruma_densa > 0.40 and humedad >= 84:
-        clases["neblina"] = 0.80
-    elif frac_cielo_azul > 0.25 and frac_bruma_densa < 0.25:
-        clases["limpio"] = 0.86
-    else:
-        # Escena mixta con dispersión de aerosoles
-        if frac_bruma_densa > 0.22 and B.mean() <= R.mean() + 0.02:
-            clases["humo"] = 0.64
-        else:
-            clases["limpio"] = 0.74
+        clases["limpio"] = 0.10
+    elif (frac_aerosol_gris > 0.38 and 0.10 <= std_sup <= 0.36 and humedad < 84) or (frac_foco_llama > 0.015 and frac_aerosol_gris > 0.25):
+        score_humo = min(0.88, 0.58 + frac_aerosol_gris * 0.45)
+        clases["humo"] = score_humo
+        clases["limpio"] = max(0.05, 0.90 - score_humo)
+    elif frac_aerosol_gris > 0.45 and humedad >= 84:
+        clases["neblina"] = 0.78
+        clases["limpio"] = 0.12
+    elif frac_cielo_azul > 0.20:
+        clases["limpio"] = 0.88
 
     return clases
 
@@ -187,9 +182,9 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     try:
         clases = clasificar_clip_http(imagen_rgb)
     except Exception as e:
-        aviso = "Sin HF_TOKEN" if "HF_TOKEN" in str(e) else "Modo Offline"
-        motor_usado = f"Física DCP-Espectral ({aviso})"
-        clases = clasificar_fisica_espectral_local(imagen_rgb, humedad, precip)
+        tag = "Agrega HF_TOKEN en Render" if "NO_TOKEN" in str(e) else "Respaldo Óptico"
+        motor_usado = f"DCP Calibrado ({tag})"
+        clases = clasificar_respaldo_calibrado(imagen_rgb, humedad, precip)
 
     if precip > 0.3:
         clases["lluvia"] += 0.30
@@ -207,30 +202,26 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     humo_aditivo = 0.0
     carga_vehicular = clases["trafico"] * 2.5
 
-    if dominante == "humo" and clases["humo"] >= 0.35:
+    if dominante == "humo" and clases["humo"] >= 0.42:
         fenomeno_str = f"🔥 Humo / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.65 + (clases["humo"] * 1.4)
-        humo_aditivo = 45.0 + (clases["humo"] * 75.0) + (densidad_optica * 25.0)
+        humo_aditivo = 45.0 + (clases["humo"] * 75.0) + (densidad_optica * 20.0)
     elif dominante == "agua_riego":
         fenomeno_str = f"💦 Riego / Aspersión de Agua Detectada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.92
-        humo_aditivo = 0.0
     elif dominante == "neblina":
         fenomeno_str = f"🌫️ Neblina Húmeda Natural ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.02
-        humo_aditivo = 0.0
     elif dominante == "lluvia":
         fenomeno_str = f"🌧️ Nubosidad / Lluvia Inminente ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.80
-        humo_aditivo = 0.0
     elif dominante == "trafico":
         fenomeno_str = f"🚗💨 Tráfico Denso / Humo Vehicular ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.25
         humo_aditivo = 18.0 + (clases["trafico"] * 35.0)
     else:
-        fenomeno_str = f"☀️ Atmósfera Limpia y Despejada ({motor_usado}: {confianza:.1f}%)"
+        fenomeno_str = f"☀️ Atmósfera Limpia / Sin Humo ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.0
-        humo_aditivo = 0.0
 
     no2_est = (8.0 + carga_vehicular * 32.0 + clases["humo"] * 24.0) / (vel_viento + 0.65)
     co_est = (0.28 + carga_vehicular * 1.25 + clases["humo"] * 1.45) / (vel_viento + 0.65)
@@ -357,58 +348,70 @@ async def analizar_tiempo_real(
     pm25_3h_antes: float = Form(10.5),
     imagen: UploadFile = File(None)
 ):
-    img_rgb = None
-    if imagen is not None:
-        contenido = await imagen.read()
-        if len(contenido) > 0:
-            pil = Image.open(io.BytesIO(contenido)).convert("RGB")
-            img_rgb = np.array(pil)
+    try:
+        img_rgb = None
+        if imagen is not None:
+            contenido = await imagen.read()
+            if contenido and len(contenido) > 0:
+                pil = Image.open(io.BytesIO(contenido))
+                pil = ImageOps.exif_transpose(pil).convert("RGB")
+                # Reducir a 640px máximo para evitar picos de RAM en fotos de alta resolución
+                pil.thumbnail((640, 640), Image.Resampling.LANCZOS)
+                img_rgb = np.array(pil)
 
-    return calcular_core(
-        ubicacion, hemisferio, norma, modo, img_rgb,
-        temp, humedad, precip, viento, dir_viento,
-        hora, mes, amplitud_24h, horas_secas, pm25_reciente, pm25_3h_antes
-    )
+        res = calcular_core(
+            ubicacion, hemisferio, norma, modo, img_rgb,
+            temp, humedad, precip, viento, dir_viento,
+            hora, mes, amplitud_24h, horas_secas, pm25_reciente, pm25_3h_antes
+        )
+        return JSONResponse(content=res)
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(status_code=500, content={"error": f"Error interno del servidor: {str(e)}"})
 
 @app.get("/", response_class=HTMLResponse)
 def web_gradio_style():
-    return """<!DOCTYPE html>
+    token_badge = "● CLIP ViT-B/32 Activo + LightGBM" if HF_TOKEN else "⚠️ Modo Respaldo (Agrega HF_TOKEN en Render)"
+    badge_bg = "#dcfce7" if HF_TOKEN else "#fef3c7"
+    badge_fg = "#166534" if HF_TOKEN else "#92400e"
+
+    return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AIREAI Global — Monitor Ambiental Inteligente</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px; }
-  .wrap { max-width: 1180px; margin: auto; }
-  .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
-  .badge-live { background: #dcfce7; color: #166534; padding: 6px 12px; border-radius: 20px; font-weight: 700; font-size: 12px; }
-  .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; }
-  @media(max-width:880px){ .grid { grid-template-columns: 1fr; } }
-  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
-  label { display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 8px 0 4px; }
-  input, select { width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; font-size: 14px; }
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
-  .btn { width: 100%; border: none; padding: 12px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 13px; }
-  .btn-orange { background: #f97316; color: #fff; font-size: 15px; }
-  .btn-blue { background: #0284c7; color: #fff; }
-  .btn-green { background: #16a34a; color: #fff; }
-  .btn-red { background: #dc2626; color: #fff; }
-  .cam-box { background: #0f172a; border-radius: 12px; overflow: hidden; position: relative; min-height: 220px; display: flex; align-items: center; justify-content: center; margin-top: 8px; }
-  video, #preview { width: 100%; max-height: 280px; object-fit: cover; display: none; }
-  .cam-placeholder { color: #94a3b8; font-size: 13px; text-align: center; padding: 20px; }
-  .res-dark { border-radius: 14px; padding: 20px; background: #0f172a; color: #f8fafc; border-left: 8px solid #16a34a; }
-  .bar-row { margin-top: 7px; }
-  .bar-lbl { display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; margin-bottom: 2px; }
-  .bar-bg { background: #1e293b; height: 8px; border-radius: 6px; overflow: hidden; }
-  .bar-fill { height: 100%; border-radius: 6px; transition: width 0.3s; }
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px; }}
+  .wrap {{ max-width: 1180px; margin: auto; }}
+  .header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }}
+  .badge-live {{ background: {badge_bg}; color: {badge_fg}; padding: 6px 12px; border-radius: 20px; font-weight: 700; font-size: 12px; }}
+  .grid {{ display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; }}
+  @media(max-width:880px){{ .grid {{ grid-template-columns: 1fr; }} }}
+  .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }}
+  label {{ display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 8px 0 4px; }}
+  input, select {{ width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; font-size: 14px; }}
+  .row2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
+  .row3 {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }}
+  .btn {{ width: 100%; border: none; padding: 12px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 13px; }}
+  .btn-orange {{ background: #f97316; color: #fff; font-size: 15px; }}
+  .btn-blue {{ background: #0284c7; color: #fff; }}
+  .btn-green {{ background: #16a34a; color: #fff; }}
+  .btn-red {{ background: #dc2626; color: #fff; }}
+  .cam-box {{ background: #0f172a; border-radius: 12px; overflow: hidden; position: relative; min-height: 220px; display: flex; align-items: center; justify-content: center; margin-top: 8px; }}
+  video, #preview {{ width: 100%; max-height: 280px; object-fit: cover; display: none; }}
+  .cam-placeholder {{ color: #94a3b8; font-size: 13px; text-align: center; padding: 20px; }}
+  .res-dark {{ border-radius: 14px; padding: 20px; background: #0f172a; color: #f8fafc; border-left: 8px solid #16a34a; }}
+  .bar-row {{ margin-top: 7px; }}
+  .bar-lbl {{ display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; margin-bottom: 2px; }}
+  .bar-bg {{ background: #1e293b; height: 8px; border-radius: 6px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; border-radius: 6px; transition: width 0.3s; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
     <h2 style="margin:0;">🌍 AIREAI Global — Monitor Ambiental Inteligente</h2>
-    <span class="badge-live">● CLIP ViT-B/32 + LightGBM Abancay</span>
+    <span class="badge-live">{token_badge}</span>
   </div>
 
   <div class="grid">
@@ -473,38 +476,61 @@ let blobActual = null;
 let intervaloLive = null;
 let ocupado = false;
 
-async function iniciarCamara(){
-  try {
+// Comprime cualquier foto pesada del móvil (4-10 MB) a 640px (~60 KB) antes de enviarla
+function comprimirImagen(fileOrBlob, maxDim = 640) {{
+  return new Promise((resolve) => {{
+    const img = new Image();
+    const url = URL.createObjectURL(fileOrBlob);
+    img.onload = () => {{
+      URL.revokeObjectURL(url);
+      let w = img.width, h = img.height;
+      if (w > maxDim || h > maxDim) {{
+        if (w > h) {{ h = Math.round(h * maxDim / w); w = maxDim; }}
+        else {{ w = Math.round(w * maxDim / h); h = maxDim; }}
+      }}
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      c.getContext("2d").drawImage(img, 0, 0, w, h);
+      c.toBlob((b) => resolve(b || fileOrBlob), "image/jpeg", 0.82);
+    }};
+    img.onerror = () => resolve(fileOrBlob);
+    img.src = url;
+  }});
+}}
+
+async function iniciarCamara(){{
+  try {{
     if(stream) stream.getTracks().forEach(t => t.stop());
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({{ video: {{ facingMode: "environment" }}, audio: false }});
     const v = document.getElementById("video");
     v.srcObject = stream;
     v.style.display = "block";
     document.getElementById("preview").style.display = "none";
     document.getElementById("cam-placeholder").style.display = "none";
-  } catch (e) {
+  }} catch (e) {{
     alert("No se pudo abrir la cámara en vivo (" + e.message + "). Usa 'Seleccionar archivo'.");
-  }
-}
+  }}
+}}
 
-function capturarBlobDeVideo(){
-  return new Promise((resolve) => {
+function capturarBlobDeVideo(){{
+  return new Promise((resolve) => {{
     const v = document.getElementById("video");
     if(!stream || v.videoWidth === 0) return resolve(null);
+    let w = v.videoWidth, h = v.videoHeight;
+    if (w > 640) {{ h = Math.round(h * 640 / w); w = 640; }}
     const c = document.getElementById("canvas");
-    c.width = v.videoWidth;
-    c.height = v.videoHeight;
-    c.getContext("2d").drawImage(v, 0, 0);
-    c.toBlob((blob) => resolve(blob), "image/jpeg", 0.85);
-  });
-}
+    c.width = w; c.height = h;
+    c.getContext("2d").drawImage(v, 0, 0, w, h);
+    c.toBlob((blob) => resolve(blob), "image/jpeg", 0.82);
+  }});
+}}
 
-async function capturarFoto(){
-  if(!stream){
+async function capturarFoto(){{
+  if(!stream){{
     await iniciarCamara();
     setTimeout(capturarFoto, 600);
     return;
-  }
+  }}
   const blob = await capturarBlobDeVideo();
   if(!blob) return;
   blobActual = blob;
@@ -514,53 +540,54 @@ async function capturarFoto(){
   document.getElementById("video").style.display = "none";
   if(intervaloLive) toggleTiempoReal();
   analizar();
-}
+}}
 
-function cargarArchivo(e){
+async function cargarArchivo(e){{
   const f = e.target.files[0];
   if(!f) return;
-  blobActual = f;
+  const comprimida = await comprimirImagen(f, 640);
+  blobActual = comprimida;
   const prev = document.getElementById("preview");
-  prev.src = URL.createObjectURL(f);
+  prev.src = URL.createObjectURL(comprimida);
   prev.style.display = "block";
   document.getElementById("video").style.display = "none";
   document.getElementById("cam-placeholder").style.display = "none";
   analizar();
-}
+}}
 
-async function toggleTiempoReal(){
+async function toggleTiempoReal(){{
   const btn = document.getElementById("btn-live");
-  if(intervaloLive){
+  if(intervaloLive){{
     clearInterval(intervaloLive);
     intervaloLive = null;
     btn.innerText = "🔴 En Vivo: OFF";
     btn.style.background = "#dc2626";
-  } else {
+  }} else {{
     if(!stream) await iniciarCamara();
     btn.innerText = "🟢 En Vivo: ON";
     btn.style.background = "#15803d";
-    intervaloLive = setInterval(async () => {
+    intervaloLive = setInterval(async () => {{
       if(ocupado) return;
       const b = await capturarBlobDeVideo();
-      if(b){
+      if(b){{
         blobActual = b;
         analizar(true);
-      }
-    }, 2500);
-  }
-}
+      }}
+    }}, 2500);
+  }}
+}}
 
-function barra(nombre, valor, color){
+function barra(nombre, valor, color){{
   return `<div class="bar-row">
-    <div class="bar-lbl"><span>${nombre}</span><span>${valor}%</span></div>
-    <div class="bar-bg"><div class="bar-fill" style="width:${valor}%;background:${color};"></div></div>
+    <div class="bar-lbl"><span>${{nombre}}</span><span>${{valor}}%</span></div>
+    <div class="bar-bg"><div class="bar-fill" style="width:${{valor}}%;background:${{color}};"></div></div>
   </div>`;
-}
+}}
 
-async function analizar(silencioso = false){
+async function analizar(silencioso = false){{
   if(ocupado) return;
   ocupado = true;
-  try {
+  try {{
     const fd = new FormData();
     fd.append("ubicacion", document.getElementById("ubicacion").value);
     fd.append("norma", document.getElementById("norma").value);
@@ -571,44 +598,48 @@ async function analizar(silencioso = false){
     fd.append("viento", document.getElementById("viento").value);
     if(blobActual) fd.append("imagen", blobActual, "captura.jpg");
 
-    if(!silencioso){
-      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando escena con CLIP ViT-B/32 + LightGBM Abancay...</div>";
-    }
+    if(!silencioso){{
+      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando escena con IA Ambiental...</div>";
+    }}
 
-    const r = await fetch("/analizar_tiempo_real", {method:"POST", body:fd});
-    const d = await r.json();
-    const p = d.probabilidades || {};
+    const r = await fetch("/analizar_tiempo_real", {{method:"POST", body:fd}});
+    const texto = await r.text();
+    if(!texto) throw new Error("El servidor se está reiniciando o tardó demasiado. Intenta nuevamente en 5 segundos.");
+    let d;
+    try {{ d = JSON.parse(texto); }} catch(_) {{ throw new Error("Respuesta no válida del servidor: " + texto.slice(0, 120)); }}
+    if(!r.ok || d.error) throw new Error(d.error || ("HTTP " + r.status));
 
+    const p = d.probabilidades || {{}};
     document.getElementById("salida").style.borderLeftColor = d.color;
     document.getElementById("salida").innerHTML = `
-      <div style="font-size:44px;font-weight:800;color:${d.color};line-height:1;">${d.pm25} <span style="font-size:16px;color:#cbd5e1;">µg/m³ PM2.5</span></div>
-      <div style="font-size:16px;font-weight:700;margin:8px 0;">${d.estado}</div>
-      <p style="color:#cbd5e1;font-size:13px;margin:6px 0 12px;">${d.recomendacion}</p>
+      <div style="font-size:44px;font-weight:800;color:${{d.color}};line-height:1;">${{d.pm25}} <span style="font-size:16px;color:#cbd5e1;">µg/m³ PM2.5</span></div>
+      <div style="font-size:16px;font-weight:700;margin:8px 0;">${{d.estado}}</div>
+      <p style="color:#cbd5e1;font-size:13px;margin:6px 0 12px;">${{d.recomendacion}}</p>
       <div style="background:#1e293b;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:13px;">
-        <b>NO₂:</b> ${d.no2} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${d.co} mg/m³ &nbsp;|&nbsp; <b>Confianza Visual:</b> ${d.exactitud}%
+        <b>NO₂:</b> ${{d.no2}} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${{d.co}} mg/m³ &nbsp;|&nbsp; <b>Confianza Visual:</b> ${{d.exactitud}}%
       </div>
-      <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${d.escena}</div>
-      ${barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}
-      ${barra("🚗💨 Tráfico Vehicular", p.trafico || 0, "#f97316")}
-      ${barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}
-      ${barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}
-      ${barra("🌧️ Lluvia / Nubes", p.lluvia || 0, "#3b82f6")}
-      ${barra("☀️ Atmósfera Limpia", p.limpio || 0, "#22c55e")}
-      <div style="font-size:11px;color:#64748b;margin-top:10px;">Motor: ${d.detalle_modelo}</div>
+      <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${{d.escena}}</div>
+      ${{barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}}
+      ${{barra("🚗💨 Tráfico Vehicular", p.trafico || 0, "#f97316")}}
+      ${{barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}}
+      ${{barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}}
+      ${{barra("🌧️ Lluvia / Nubes", p.lluvia || 0, "#3b82f6")}}
+      ${{barra("☀️ Atmósfera Limpia", p.limpio || 0, "#22c55e")}}
+      <div style="font-size:11px;color:#64748b;margin-top:10px;">Motor: ${{d.detalle_modelo}}</div>
     `;
 
-    if(d.mapa_b64){
+    if(d.mapa_b64){{
       const img = document.getElementById("mapa");
       img.src = "data:image/jpeg;base64," + d.mapa_b64;
       img.style.display = "block";
       document.getElementById("mapa-txt").style.display = "none";
-    }
-  } catch (err) {
-    if(!silencioso) document.getElementById("salida").innerHTML = "Error: " + err.message;
-  } finally {
+    }}
+  }} catch (err) {{
+    if(!silencioso) document.getElementById("salida").innerHTML = "<div style='color:#f87171;font-weight:700;'>⚠️ " + err.message + "</div>";
+  }} finally {{
     ocupado = false;
-  }
-}
+  }}
+}}
 </script>
 </body></html>"""
 
