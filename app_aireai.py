@@ -26,16 +26,16 @@ CLIP_URL = "https://router.huggingface.co/hf-inference/models/openai/clip-vit-ba
 
 PROMPTS_POR_CLASE = {
     "limpio": [
-        "a clear sunny outdoor landscape, mountains, trees or clean city street with blue sky",
+        "a clear sunny outdoor landscape, green mountains or clean city street with blue sky and high visibility",
         "a clean indoor room, bedroom, office, wall or normal environment with clean air and no smoke"
     ],
     "humo": [
-        "wildfire smoke plume rising from burning forest, hills or dry grass fire",
-        "thick grey or black smoke cloud from fire or burning trash outdoors"
+        "wildfire smoke plume rising from burning forest, hills or dry grass fire with flames or dark ash",
+        "thick grey or black toxic smoke cloud from burning garbage or industrial fire"
     ],
     "neblina": [
-        "natural white morning fog, mist or low clouds covering mountains and valleys",
-        "dense humid fog over hills with low visibility and no fire"
+        "clean natural white morning fog, cool mountain mist or low clouds covering green hills with no fire and no smoke",
+        "peaceful misty valley with white cloud fog and damp vegetation, zero fire"
     ],
     "agua_riego": [
         "agricultural sprinkler irrigation spraying water mist over green crops",
@@ -126,40 +126,54 @@ def clasificar_clip_http(imagen_rgb):
 
 def clasificar_respaldo_calibrado(imagen_rgb, humedad, precip):
     """
-    Respaldo físico conservador (anti falsos positivos en interiores o paredes):
-    Exige textura turbulenta real de humo (std de brillo en rango atmosférico) +
-    desaturación de aerosol + contraste entre zona superior (pluma) e inferior (terreno).
+    Separa físicamente NEBLINA NATURAL vs. HUMO DE INCENDIO sin depender solo del slider de humedad:
+    - Neblina natural: dispersión de Mie uniforme y fría (B >= R - 0.02), brillo alto (> 0.55),
+      suavidad horizontal alta (sin columnas turbulentas) y ausencia de tonos cálidos de combustión.
+    - Humo / Incendio: presencia de tonos cálidos/pardos (R > B + 0.04) o núcleos oscuros de hollín,
+      turbulencia de pluma (varianza espacial en bordes) o focos de llama.
     """
     h, w, _ = imagen_rgb.shape
-    corte = int(h * 0.62)
+    corte = int(h * 0.65)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
-    inf = imagen_rgb[corte:, :, :].astype(np.float32) / 255.0
+    full = imagen_rgb.astype(np.float32) / 255.0
 
     R, G, B = sup[:, :, 0], sup[:, :, 1], sup[:, :, 2]
     dark = np.min(sup, axis=2)
     bright = np.max(sup, axis=2)
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
-    # Una pared lisa tiene varianza muy baja (<0.08); un incendio tiene nubes turbulentas (0.12 - 0.32)
+    # Gradiente horizontal vs vertical (la neblina es estratificada horizontalmente; el humo sube en columnas)
+    grad_x = float(np.abs(np.diff(bright, axis=1)).mean())
+    grad_y = float(np.abs(np.diff(bright, axis=0)).mean())
     std_sup = float(np.std(bright))
-    frac_aerosol_gris = float(np.mean((dark > 0.42) & (sat < 0.24) & (np.abs(R - B) < 0.14)))
-    frac_cielo_azul = float(np.mean((B > R + 0.06) & (B > 0.32)))
-    frac_foco_llama = float(np.mean((R > 0.85) & (G > 0.45) & (B < 0.30)))
+
+    # Máscaras espectrales
+    velo_blanco = (dark > 0.45) & (sat < 0.25)
+    frac_velo = float(np.mean(velo_blanco))
+    frac_velo_frio = float(np.mean(velo_blanco & (B >= R - 0.015)))  # Neblina blanca/azulada fría
+    frac_velo_calido = float(np.mean(velo_blanco & (R > B + 0.035))) # Humo parduzco/amarillento
+    frac_foco_llama = float(np.mean((full[:, :, 0] > 0.82) & (full[:, :, 1] > 0.40) & (full[:, :, 2] < 0.30)))
+    frac_cielo_azul = float(np.mean((B > R + 0.07) & (B > 0.35)))
     oscurecimiento = float(np.mean(bright < 0.20))
 
-    clases = {"limpio": 0.78, "humo": 0.04, "neblina": 0.06, "agua_riego": 0.03, "lluvia": 0.04, "trafico": 0.05}
+    clases = {"limpio": 0.72, "humo": 0.04, "neblina": 0.08, "agua_riego": 0.04, "lluvia": 0.05, "trafico": 0.07}
 
-    if precip > 0.3 or oscurecimiento > 0.50:
-        clases["lluvia"] = 0.78
-        clases["limpio"] = 0.10
-    elif (frac_aerosol_gris > 0.38 and 0.10 <= std_sup <= 0.36 and humedad < 84) or (frac_foco_llama > 0.015 and frac_aerosol_gris > 0.25):
-        score_humo = min(0.88, 0.58 + frac_aerosol_gris * 0.45)
+    if precip > 0.3 or (oscurecimiento > 0.50 and frac_foco_llama < 0.01):
+        clases["lluvia"] = 0.80
+        clases["limpio"] = 0.08
+    elif frac_foco_llama > 0.008 or (frac_velo_calido > 0.22 and 0.09 <= std_sup <= 0.38):
+        # Humo real con tono cálido de combustión o foco de fuego
+        score_humo = min(0.90, 0.62 + frac_velo_calido * 0.5 + frac_foco_llama * 2.0)
         clases["humo"] = score_humo
-        clases["limpio"] = max(0.05, 0.90 - score_humo)
-    elif frac_aerosol_gris > 0.45 and humedad >= 84:
-        clases["neblina"] = 0.78
-        clases["limpio"] = 0.12
-    elif frac_cielo_azul > 0.20:
+        clases["neblina"] = 0.08
+        clases["limpio"] = max(0.04, 0.86 - score_humo)
+    elif frac_velo > 0.32 and frac_velo_frio >= frac_velo_calido and grad_x < 0.045:
+        # Neblina natural blanca/fría y homogénea (independiente de si el usuario olvidó subir la humedad)
+        score_neb = min(0.88, 0.60 + frac_velo_frio * 0.45)
+        clases["neblina"] = score_neb
+        clases["humo"] = 0.06
+        clases["limpio"] = max(0.06, 0.86 - score_neb)
+    elif frac_cielo_azul > 0.22 and frac_velo < 0.25:
         clases["limpio"] = 0.88
 
     return clases
@@ -188,8 +202,8 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
 
     if precip > 0.3:
         clases["lluvia"] += 0.30
-    if humedad >= 86 and clases["humo"] < 0.55:
-        clases["neblina"] += 0.20
+    if humedad >= 85 and clases["humo"] < 0.60:
+        clases["neblina"] += 0.25
 
     total_p = sum(clases.values())
     for k in clases:
@@ -202,7 +216,7 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     humo_aditivo = 0.0
     carga_vehicular = clases["trafico"] * 2.5
 
-    if dominante == "humo" and clases["humo"] >= 0.42:
+    if dominante == "humo" and clases["humo"] >= 0.44:
         fenomeno_str = f"🔥 Humo / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.65 + (clases["humo"] * 1.4)
         humo_aditivo = 45.0 + (clases["humo"] * 75.0) + (densidad_optica * 20.0)
@@ -355,7 +369,6 @@ async def analizar_tiempo_real(
             if contenido and len(contenido) > 0:
                 pil = Image.open(io.BytesIO(contenido))
                 pil = ImageOps.exif_transpose(pil).convert("RGB")
-                # Reducir a 640px máximo para evitar picos de RAM en fotos de alta resolución
                 pil.thumbnail((640, 640), Image.Resampling.LANCZOS)
                 img_rgb = np.array(pil)
 
@@ -476,7 +489,6 @@ let blobActual = null;
 let intervaloLive = null;
 let ocupado = false;
 
-// Comprime cualquier foto pesada del móvil (4-10 MB) a 640px (~60 KB) antes de enviarla
 function comprimirImagen(fileOrBlob, maxDim = 640) {{
   return new Promise((resolve) => {{
     const img = new Image();
@@ -604,9 +616,9 @@ async function analizar(silencioso = false){{
 
     const r = await fetch("/analizar_tiempo_real", {{method:"POST", body:fd}});
     const texto = await r.text();
-    if(!texto) throw new Error("El servidor se está reiniciando o tardó demasiado. Intenta nuevamente en 5 segundos.");
+    if(!texto) throw new Error("El servidor se está reiniciando. Intenta en 5 segundos.");
     let d;
-    try {{ d = JSON.parse(texto); }} catch(_) {{ throw new Error("Respuesta no válida del servidor: " + texto.slice(0, 120)); }}
+    try {{ d = JSON.parse(texto); }} catch(_) {{ throw new Error("Respuesta no válida: " + texto.slice(0, 120)); }}
     if(!r.ok || d.error) throw new Error(d.error || ("HTTP " + r.status));
 
     const p = d.probabilidades || {{}};
