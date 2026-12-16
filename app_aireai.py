@@ -26,7 +26,6 @@ features_nowcast = art_nowcast["features"]
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 CLIP_URL = "https://router.huggingface.co/hf-inference/models/openai/clip-vit-base-patch32"
 
-# Prompts visuales puros y altamente discriminativos (sin ambigüedad)
 ETIQUETAS_CLIP = {
     "wildfire smoke plume, forest fire burning, thick grey or white smoke rising from fire": "humo",
     "white morning fog, natural mountain mist or low clouds on green hills without fire": "neblina",
@@ -45,7 +44,7 @@ ESTANDARES_GLOBALES = {
 }
 
 # ==============================================================================
-# 2. MOTOR DE VISIÓN ARTIFICIAL AUTÓNOMO (INDEPENDIENTE DE LOS SLIDERS)
+# 2. MOTOR DE VISIÓN ARTIFICIAL AUTÓNOMO (CLIP + FÍSICA ESPECTRAL DCP)
 # ==============================================================================
 def generar_mapa_calor_b64(dark_full, corte):
     norm = dark_full.astype(np.float32) / 255.0
@@ -107,13 +106,6 @@ def inferencia_clip_remota(imagen_rgb):
     return clases
 
 def inferencia_fisica_pura_imagen(imagen_rgb):
-    """
-    Analizador 100% basado en la física óptica de la imagen (sin depender de los sliders):
-    - Separa humo turbulento (columnas, volutas de humo, bordes irregulares, subtono cálido/carbón o llamas)
-    - Separa neblina laminar (velo blanco-frío homogéneo que cubre el horizonte de lado a lado)
-    - Separa cielo azul limpio / interiores estables
-    - Separa tormenta oscura y tráfico urbano
-    """
     h, w, _ = imagen_rgb.shape
     corte = int(h * 0.62)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
@@ -125,18 +117,14 @@ def inferencia_fisica_pura_imagen(imagen_rgb):
     bright = np.max(sup, axis=2)
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
-    # 1. Textura de volutas (desviación estándar local en bloques 8x8)
     bh, bw = max(1, sup.shape[0] // 8), max(1, sup.shape[1] // 8)
     bloques = bright[:bh*8, :bw*8].reshape(bh, 8, bw, 8).std(axis=(1, 3))
     turbulencia_local = float(np.mean(bloques))
-    std_global = float(np.std(bright))
 
-    # 2. Concentración de pluma (diferencia entre zonas de humo denso y cielo despejado)
     p90_dark = float(np.percentile(dark, 90))
     p20_dark = float(np.percentile(dark, 20))
     rango_pluma = p90_dark - p20_dark
 
-    # 3. Espectro de color
     velo = (dark > 0.36) & (sat < 0.26)
     frac_velo = float(np.mean(velo))
     frac_velo_frio = float(np.mean(velo & (B >= R - 0.008)))
@@ -147,15 +135,12 @@ def inferencia_fisica_pura_imagen(imagen_rgb):
     oscuro_tormenta = float(np.mean(bright < 0.23))
     asfalto_inf = float(np.mean((np.max(inf, axis=2) < 0.32) & ((np.max(inf, axis=2) - np.min(inf, axis=2)) < 0.15)))
 
-    # Cálculo continuo de probabilidades
     s_humo = 0.04
     if frac_llama > 0.004:
         s_humo += min(0.75, frac_llama * 22.0)
-    # El humo tiene rango_pluma alto (nube concentrada en parte del cielo) + turbulencia de volutas
     if (frac_velo > 0.18 or frac_humo_gris_denso > 0.22) and (rango_pluma > 0.24 or turbulencia_local > 0.028 or frac_velo_calido > 0.10):
         s_humo += (frac_velo * 0.75) + (rango_pluma * 0.85) + (frac_velo_calido * 0.65) + (frac_humo_gris_denso * 0.45)
 
-    # La neblina cubre de forma homogénea (rango_pluma bajo, turbulencia baja, tono frío B >= R)
     s_neblina = 0.04
     if frac_velo > 0.28 and frac_llama < 0.003:
         homogeneidad = max(0.0, 1.0 - (rango_pluma * 2.2))
@@ -198,13 +183,11 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
 
     if probs_clip is not None:
         motor_usado = "CLIP ViT-B/32 + Espectro DCP"
-        # 82% red neuronal CLIP pura sobre la imagen + 18% física óptica (sin distorsión de sliders)
         clases = {k: 0.82 * probs_clip[k] + 0.18 * probs_fisica[k] for k in probs_fisica}
     else:
         motor_usado = "Visión Física DCP Multi-Canal"
         clases = probs_fisica
 
-    # Solo sumar lluvia si el usuario reportó precipitación activa real (> 0.5 mm/h)
     if precip > 0.5:
         clases["lluvia"] += 0.25
 
@@ -338,7 +321,7 @@ def calcular_core(
     }
 
 # ==============================================================================
-# 4. API REST + INTERFAZ WEB COMPLETA (CLIMA EN VIVO + VISIÓN AUTÓNOMA)
+# 4. API REST + INTERFAZ WEB COMPLETA (SIN F-STRINGS EN HTML)
 # ==============================================================================
 app = FastAPI(title="AIREAI Cerebro Real API")
 app.add_middleware(
@@ -391,51 +374,45 @@ async def analizar_tiempo_real(
         traceback.print_exc()
         return JSONResponse(status_code=500, content={"error": f"Error interno del servidor: {str(e)}"})
 
-@app.get("/", response_class=HTMLResponse)
-def web_gradio_style():
-    token_badge = "● CLIP ViT-B/32 + Física DCP + LightGBM" if HF_TOKEN else "● Visión Física DCP + LightGBM (Agrega HF_TOKEN para CLIP)"
-    badge_bg = "#dcfce7" if HF_TOKEN else "#e0f2fe"
-    badge_fg = "#166534" if HF_TOKEN else "#0369a1"
-
-    return f"""<!DOCTYPE html>
+HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AIREAI Global — Monitor Ambiental Inteligente</title>
 <style>
-  body {{ font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px; }}
-  .wrap {{ max-width: 1180px; margin: auto; }}
-  .header {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }}
-  .badge-live {{ background: {badge_bg}; color: {badge_fg}; padding: 6px 12px; border-radius: 20px; font-weight: 700; font-size: 12px; }}
-  .grid {{ display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; }}
-  @media(max-width:880px){{ .grid {{ grid-template-columns: 1fr; }} }}
-  .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }}
-  label {{ display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 8px 0 4px; }}
-  input, select {{ width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; font-size: 14px; }}
-  .row2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
-  .row3 {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }}
-  .btn {{ width: 100%; border: none; padding: 11px 8px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 12px; }}
-  .btn-orange {{ background: #f97316; color: #fff; font-size: 15px; padding: 13px; }}
-  .btn-blue {{ background: #0284c7; color: #fff; }}
-  .btn-green {{ background: #16a34a; color: #fff; }}
-  .btn-red {{ background: #dc2626; color: #fff; }}
-  .btn-sat {{ background: #0f172a; color: #38bdf8; border: 1px solid #38bdf8; margin-top: 6px; }}
-  .cam-box {{ background: #0f172a; border-radius: 12px; overflow: hidden; position: relative; min-height: 220px; display: flex; align-items: center; justify-content: center; margin-top: 8px; }}
-  video, #preview {{ width: 100%; max-height: 280px; object-fit: cover; display: none; }}
-  .cam-placeholder {{ color: #94a3b8; font-size: 13px; text-align: center; padding: 20px; }}
-  .res-dark {{ border-radius: 14px; padding: 20px; background: #0f172a; color: #f8fafc; border-left: 8px solid #16a34a; }}
-  .bar-row {{ margin-top: 7px; }}
-  .bar-lbl {{ display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; margin-bottom: 2px; }}
-  .bar-bg {{ background: #1e293b; height: 8px; border-radius: 6px; overflow: hidden; }}
-  .bar-fill {{ height: 100%; border-radius: 6px; transition: width 0.3s; }}
-  details summary {{ cursor: pointer; font-size: 12px; font-weight: 700; color: #0284c7; margin-top: 8px; }}
+  body { font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px; }
+  .wrap { max-width: 1180px; margin: auto; }
+  .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+  .badge-live { background: __BADGE_BG__; color: __BADGE_FG__; padding: 6px 12px; border-radius: 20px; font-weight: 700; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; }
+  @media(max-width:880px){ .grid { grid-template-columns: 1fr; } }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
+  label { display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 8px 0 4px; }
+  input, select { width: 100%; padding: 9px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; font-size: 14px; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .btn { width: 100%; border: none; padding: 11px 8px; font-weight: 800; border-radius: 10px; cursor: pointer; font-size: 12px; }
+  .btn-orange { background: #f97316; color: #fff; font-size: 15px; padding: 13px; }
+  .btn-blue { background: #0284c7; color: #fff; }
+  .btn-green { background: #16a34a; color: #fff; }
+  .btn-red { background: #dc2626; color: #fff; }
+  .btn-sat { background: #0f172a; color: #38bdf8; border: 1px solid #38bdf8; margin-top: 6px; }
+  .cam-box { background: #0f172a; border-radius: 12px; overflow: hidden; position: relative; min-height: 220px; display: flex; align-items: center; justify-content: center; margin-top: 8px; }
+  video, #preview { width: 100%; max-height: 280px; object-fit: cover; display: none; }
+  .cam-placeholder { color: #94a3b8; font-size: 13px; text-align: center; padding: 20px; }
+  .res-dark { border-radius: 14px; padding: 20px; background: #0f172a; color: #f8fafc; border-left: 8px solid #16a34a; }
+  .bar-row { margin-top: 7px; }
+  .bar-lbl { display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; margin-bottom: 2px; }
+  .bar-bg { background: #1e293b; height: 8px; border-radius: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 6px; transition: width 0.3s; }
+  details summary { cursor: pointer; font-size: 12px; font-weight: 700; color: #0284c7; margin-top: 8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
     <h2 style="margin:0;">🌍 AIREAI Global — Monitor Ambiental Inteligente</h2>
-    <span class="badge-live">{token_badge}</span>
+    <span class="badge-live">__TOKEN_BADGE__</span>
   </div>
 
   <div class="grid">
@@ -465,7 +442,7 @@ def web_gradio_style():
           <div><label>Ciudad / Estación</label><input id="ubicacion" value="Abancay, Apurímac"></div>
           <div><label>Norma Internacional</label><select id="norma"><option value="OMS">OMS (15 µg/m³)</option><option value="UE">Unión Europea (25 µg/m³)</option><option value="EPA">EPA EE.UU. (35 µg/m³)</option><option value="MINAM">MINAM Perú (50 µg/m³)</option></select></div>
         </div>
-        <button type="button" class="btn btn-sat" id="btn-clima" onclick="sincronizarClimaReal()">🛰️ Sincronizar Clima Real Automático (GPS / Abancay)</button>
+        <button type="button" class="btn btn-sat" id="btn-clima" onclick="sincronizarClimaReal()">🛰️ Sincronizar Clima Real Automático (Abancay)</button>
         <div id="clima-info" style="font-size:11px;color:#16a34a;margin-top:5px;font-weight:600;"></div>
 
         <details>
@@ -507,13 +484,212 @@ let blobActual = null;
 let intervaloLive = null;
 let ocupado = false;
 
-async function sincronizarClimaReal(lat = -13.6339, lon = -72.8814, nombre = "Abancay, Apurímac") {{
+async function sincronizarClimaReal(lat = -13.6339, lon = -72.8814, nombre = "Abancay, Apurímac") {
   const info = document.getElementById("clima-info");
   info.innerText = "🛰️ Obteniendo telemetría meteorológica en vivo...";
-  try {{
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${{lat}}&longitude=${{lon}}&current=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m&wind_speed_unit=ms`;
+  try {
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m&wind_speed_unit=ms`;
     const r = await fetch(url);
     const d = await r.json();
-    if(d.current){{
+    if(d.current){
       document.getElementById("temp").value = d.current.temperature_2m;
-      document.getElementBy
+      document.getElementById("humedad").value = d.current.relative_humidity_2m;
+      document.getElementById("precip").value = d.current.precipitation;
+      document.getElementById("viento").value = d.current.wind_speed_10m;
+      document.getElementById("ubicacion").value = nombre;
+      info.innerText = `✅ Clima real (${nombre}): ${d.current.temperature_2m}°C | Hum: ${d.current.relative_humidity_2m}% | Viento: ${d.current.wind_speed_10m} m/s`;
+    }
+  } catch(e) {
+    info.innerText = "⚠️ Usando valores base locales.";
+  }
+}
+
+window.addEventListener("load", () => {
+  sincronizarClimaReal();
+});
+
+function comprimirImagen(fileOrBlob, maxDim = 640) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const url = URL.createObjectURL(fileOrBlob);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let w = img.width, h = img.height;
+      if (w > maxDim || h > maxDim) {
+        if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
+        else { w = Math.round(w * maxDim / h); h = maxDim; }
+      }
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      c.getContext("2d").drawImage(img, 0, 0, w, h);
+      c.toBlob((b) => resolve(b || fileOrBlob), "image/jpeg", 0.85);
+    };
+    img.onerror = () => resolve(fileOrBlob);
+    img.src = url;
+  });
+}
+
+async function iniciarCamara(){
+  try {
+    if(stream) stream.getTracks().forEach(t => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+    const v = document.getElementById("video");
+    v.srcObject = stream;
+    v.style.display = "block";
+    document.getElementById("preview").style.display = "none";
+    document.getElementById("cam-placeholder").style.display = "none";
+  } catch (e) {
+    alert("No se pudo abrir la cámara en vivo (" + e.message + "). Usa 'Subir foto'.");
+  }
+}
+
+function capturarBlobDeVideo(){
+  return new Promise((resolve) => {
+    const v = document.getElementById("video");
+    if(!stream || v.videoWidth === 0) return resolve(null);
+    let w = v.videoWidth, h = v.videoHeight;
+    if (w > 640) { h = Math.round(h * 640 / w); w = 640; }
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    c.getContext("2d").drawImage(v, 0, 0, w, h);
+    c.toBlob((blob) => resolve(blob), "image/jpeg", 0.85);
+  });
+}
+
+async function capturarFoto(){
+  if(!stream){
+    await iniciarCamara();
+    setTimeout(capturarFoto, 600);
+    return;
+  }
+  const blob = await capturarBlobDeVideo();
+  if(!blob) return;
+  blobActual = blob;
+  const prev = document.getElementById("preview");
+  prev.src = URL.createObjectURL(blob);
+  prev.style.display = "block";
+  document.getElementById("video").style.display = "none";
+  if(intervaloLive) toggleTiempoReal();
+  analizar();
+}
+
+async function cargarArchivo(e){
+  const f = e.target.files[0];
+  if(!f) return;
+  const comprimida = await comprimirImagen(f, 640);
+  blobActual = comprimida;
+  const prev = document.getElementById("preview");
+  prev.src = URL.createObjectURL(comprimida);
+  prev.style.display = "block";
+  document.getElementById("video").style.display = "none";
+  document.getElementById("cam-placeholder").style.display = "none";
+  analizar();
+}
+
+async function toggleTiempoReal(){
+  const btn = document.getElementById("btn-live");
+  if(intervaloLive){
+    clearInterval(intervaloLive);
+    intervaloLive = null;
+    btn.innerText = "🔴 En Vivo: OFF";
+    btn.style.background = "#dc2626";
+  } else {
+    if(!stream) await iniciarCamara();
+    btn.innerText = "🟢 En Vivo: ON";
+    btn.style.background = "#15803d";
+    intervaloLive = setInterval(async () => {
+      if(ocupado) return;
+      const b = await capturarBlobDeVideo();
+      if(b){
+        blobActual = b;
+        analizar(true);
+      }
+    }, 2500);
+  }
+}
+
+function barra(nombre, valor, color){
+  return `<div class="bar-row">
+    <div class="bar-lbl"><span>${nombre}</span><span>${valor}%</span></div>
+    <div class="bar-bg"><div class="bar-fill" style="width:${valor}%;background:${color};"></div></div>
+  </div>`;
+}
+
+async function analizar(silencioso = false){
+  if(ocupado) return;
+  ocupado = true;
+  try {
+    const ahora = new Date();
+    const fd = new FormData();
+    fd.append("ubicacion", document.getElementById("ubicacion").value);
+    fd.append("norma", document.getElementById("norma").value);
+    fd.append("modo", document.getElementById("modo").value);
+    fd.append("temp", document.getElementById("temp").value);
+    fd.append("humedad", document.getElementById("humedad").value);
+    fd.append("precip", document.getElementById("precip").value);
+    fd.append("viento", document.getElementById("viento").value);
+    fd.append("hora", ahora.getHours());
+    fd.append("mes", ahora.getMonth() + 1);
+    if(blobActual) fd.append("imagen", blobActual, "captura.jpg");
+
+    if(!silencioso){
+      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando imagen y atmósfera en tiempo real...</div>";
+    }
+
+    const r = await fetch("/analizar_tiempo_real", {method:"POST", body:fd});
+    const texto = await r.text();
+    if(!texto) throw new Error("El servidor se está reiniciando. Intenta en 5 segundos.");
+    let d;
+    try { d = JSON.parse(texto); } catch(_) { throw new Error("Respuesta no válida: " + texto.slice(0, 120)); }
+    if(!r.ok || d.error) throw new Error(d.error || ("HTTP " + r.status));
+
+    const p = d.probabilidades || {};
+    document.getElementById("salida").style.borderLeftColor = d.color;
+    document.getElementById("salida").innerHTML = `
+      <div style="font-size:44px;font-weight:800;color:${d.color};line-height:1;">${d.pm25} <span style="font-size:16px;color:#cbd5e1;">µg/m³ PM2.5</span></div>
+      <div style="font-size:16px;font-weight:700;margin:8px 0;">${d.estado}</div>
+      <p style="color:#cbd5e1;font-size:13px;margin:6px 0 12px;">${d.recomendacion}</p>
+      <div style="background:#1e293b;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:13px;">
+        <b>NO₂:</b> ${d.no2} µg/m³ &nbsp;|&nbsp; <b>CO:</b> ${d.co} mg/m³ &nbsp;|&nbsp; <b>Confianza Visual:</b> ${d.exactitud}%
+      </div>
+      <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${d.escena}</div>
+      ${barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}
+      ${barra("🚗💨 Tráfico Vehicular", p.trafico || 0, "#f97316")}
+      ${barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}
+      ${barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}
+      ${barra("🌧️ Lluvia / Nubes", p.lluvia || 0, "#3b82f6")}
+      ${barra("☀️ Atmósfera Limpia", p.limpio || 0, "#22c55e")}
+      <div style="font-size:11px;color:#64748b;margin-top:10px;">Motor: ${d.detalle_modelo}</div>
+    `;
+
+    if(d.mapa_b64){
+      const img = document.getElementById("mapa");
+      img.src = "data:image/jpeg;base64," + d.mapa_b64;
+      img.style.display = "block";
+      document.getElementById("mapa-txt").style.display = "none";
+    }
+  } catch (err) {
+    if(!silencioso) document.getElementById("salida").innerHTML = "<div style='color:#f87171;font-weight:700;'>⚠️ " + err.message + "</div>";
+  } finally {
+    ocupado = false;
+  }
+}
+</script>
+</body></html>"""
+
+@app.get("/", response_class=HTMLResponse)
+def web_gradio_style():
+    token_badge = "● CLIP ViT-B/32 + Física DCP + LightGBM" if HF_TOKEN else "● Visión Física DCP + LightGBM (Agrega HF_TOKEN para CLIP)"
+    badge_bg = "#dcfce7" if HF_TOKEN else "#e0f2fe"
+    badge_fg = "#166534" if HF_TOKEN else "#0369a1"
+    return (
+        HTML_TEMPLATE
+        .replace("__TOKEN_BADGE__", token_badge)
+        .replace("__BADGE_BG__", badge_bg)
+        .replace("__BADGE_FG__", badge_fg)
+    )
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 10000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
