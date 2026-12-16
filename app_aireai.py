@@ -24,17 +24,20 @@ modelo_nowcast = art_nowcast["modelo"]
 features_nowcast = art_nowcast["features"]
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
-CLIP_URL = "https://router.huggingface.co/hf-inference/models/openai/clip-vit-base-patch32"
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 
-ETIQUETAS_CLIP = {
-    "wildfire smoke plume, forest fire burning, thick grey or white smoke rising from fire": "humo",
-    "white morning fog, natural mountain mist or low clouds on green hills without fire": "neblina",
-    "busy street traffic with cars, buses and vehicle exhaust smoke": "trafico",
-    "water sprinkler irrigation spraying water mist on green plants": "agua_riego",
-    "dark heavy rain storm clouds and rainy overcast sky": "lluvia",
-    "clear sunny landscape with blue sky or clean indoor room with no smoke": "limpio",
+SIGLIP_URL = "https://router.huggingface.co/hf-inference/models/google/siglip-so400m-patch14-384"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+ETIQUETAS_VISION = {
+    "a wildfire, forest fire, burning grass or thick smoke plume rising from fire": "humo",
+    "exhaust smoke or fumes coming out of a car, bus or truck tailpipe on a road": "trafico",
+    "natural white morning fog, damp mist or low clouds covering green mountains with zero fire": "neblina",
+    "water sprinkler, hose or fountain spraying clean water mist on plants": "agua_riego",
+    "dark heavy rain clouds and stormy rainy weather": "lluvia",
+    "a clear sunny outdoor scene with blue sky or a clean indoor room with fresh air": "limpio",
 }
-LISTA_LABELS = list(ETIQUETAS_CLIP.keys())
+LISTA_LABELS = list(ETIQUETAS_VISION.keys())
 
 ESTANDARES_GLOBALES = {
     "OMS": {"nombre": "OMS (Guía Global 2021 - 15 µg/m³)", "pm25": 15.0, "no2": 25.0, "co": 4.0},
@@ -44,7 +47,7 @@ ESTANDARES_GLOBALES = {
 }
 
 # ==============================================================================
-# 2. MOTOR DE VISIÓN ARTIFICIAL AUTÓNOMO (CLIP + FÍSICA ESPECTRAL DCP)
+# 2. MOTORES DE VISIÓN ARTIFICIAL DE ALTA PRECISIÓN
 # ==============================================================================
 def generar_mapa_calor_b64(dark_full, corte):
     norm = dark_full.astype(np.float32) / 255.0
@@ -68,22 +71,80 @@ def evaluar_riesgo_global(pm25, limite_norma, nombre_norma):
     else:
         return f"🔴 PELIGROSA (Supera límite {limite_norma:.0f} µg/m³)", "#dc2626", "Episodio crítico de contaminación atmosférica. Uso recomendado de mascarilla."
 
-def inferencia_clip_remota(imagen_rgb):
-    if not HF_TOKEN:
-        return None
-    pil = Image.fromarray(imagen_rgb)
-    pil.thumbnail((336, 336))
+def imagen_a_b64(pil_img, max_size=512):
+    copia = pil_img.copy()
+    copia.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    pil.save(buf, format="JPEG", quality=88)
-    img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    copia.save(buf, format="JPEG", quality=88)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+def inferencia_vlm_groq(pil_img):
+    """
+    Motor 1: Modelo Vision-Language real (Llama-3.2 Vision).
+    Distingue con razonamiento espacial: humo de incendio vs. humo de escape de auto
+    vs. neblina/humedad vs. riego vs. lluvia vs. aire limpio.
+    """
+    if not GROQ_API_KEY:
+        return None, ""
+    img_b64 = imagen_a_b64(pil_img, 512)
+    prompt = (
+        "Analiza esta imagen como experto en monitoreo ambiental y calidad del aire. "
+        "Diferencia estrictamente entre: "
+        "1) humo (humo de incendio forestal, quema de basura, fogata o humo industrial denso), "
+        "2) trafico (humo saliendo del tubo de escape de un auto/bus/camion o congestion vehicular), "
+        "3) neblina (neblina natural humeda, bruma de cerro o nubes bajas limpias sin fuego), "
+        "4) agua_riego (aspersor, manguera, fuente o vapor de agua limpia), "
+        "5) lluvia (nubes oscuras de tormenta o lluvia), "
+        "6) limpio (cielo despejado, paisaje limpio o interior sin humo). "
+        "Responde UNICAMENTE un JSON valido con este formato exacto, donde las 6 probabilidades sumen 1.0: "
+        '{"humo":0.0,"trafico":0.0,"neblina":0.0,"agua_riego":0.0,"lluvia":0.0,"limpio":0.0,"observacion":"explicacion breve en espanol"}'
+    )
+    body = json.dumps({
+        "model": "llama-3.2-11b-vision-preview",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+            ]
+        }],
+        "temperature": 0.1,
+        "max_tokens": 220
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        GROQ_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    txt = data["choices"][0]["message"]["content"].strip()
+    ini, fin = txt.find("{"), txt.rfind("}") + 1
+    parsed = json.loads(txt[ini:fin])
+    clases = {
+        "humo": float(parsed.get("humo", 0.0)),
+        "trafico": float(parsed.get("trafico", 0.0)),
+        "neblina": float(parsed.get("neblina", 0.0)),
+        "agua_riego": float(parsed.get("agua_riego", 0.0)),
+        "lluvia": float(parsed.get("lluvia", 0.0)),
+        "limpio": float(parsed.get("limpio", 0.0)),
+    }
+    obs = str(parsed.get("observacion", ""))
+    return clases, obs
+
+def llamar_siglip_crop(pil_crop):
+    img_b64 = imagen_a_b64(pil_crop, 384)
     payload = json.dumps({
         "inputs": img_b64,
         "parameters": {"candidate_labels": LISTA_LABELS}
     }).encode("utf-8")
-
     req = urllib.request.Request(
-        CLIP_URL,
+        SIGLIP_URL,
         data=payload,
         headers={
             "Authorization": f"Bearer {HF_TOKEN}",
@@ -93,76 +154,67 @@ def inferencia_clip_remota(imagen_rgb):
     )
     with urllib.request.urlopen(req, timeout=14) as resp:
         res = json.loads(resp.read().decode("utf-8"))
-
     if isinstance(res, dict) and "error" in res:
-        return None
-
-    clases = {"limpio": 0.0, "humo": 0.0, "neblina": 0.0, "agua_riego": 0.0, "lluvia": 0.0, "trafico": 0.0}
+        raise RuntimeError(res["error"])
+    scores = {k: 0.0 for k in ["limpio", "humo", "neblina", "agua_riego", "lluvia", "trafico"]}
     for item in res:
         lbl = item.get("label", "")
-        sc = float(item.get("score", 0.0))
-        if lbl in ETIQUETAS_CLIP:
-            clases[ETIQUETAS_CLIP[lbl]] += sc
-    return clases
+        if lbl in ETIQUETAS_VISION:
+            scores[ETIQUETAS_VISION[lbl]] += float(item.get("score", 0.0))
+    return scores
 
-def inferencia_fisica_pura_imagen(imagen_rgb):
+def inferencia_siglip_multizona(pil_img):
+    """
+    Motor 2: SigLIP-SO400M (384px) con análisis multi-zona:
+    Evalúa la imagen completa + recorte inferior (escapes de autos/focos bajos)
+    para no perder humo vehicular pequeño ni focos iniciales.
+    """
+    if not HF_TOKEN:
+        return None
+    w, h = pil_img.size
+    global_sc = llamar_siglip_crop(pil_img)
+
+    # Recorte de mitad inferior (donde están los tubos de escape y focos de quema)
+    crop_inf = pil_img.crop((0, int(h * 0.35), w, h))
+    inf_sc = llamar_siglip_crop(crop_inf)
+
+    combinado = {}
+    for k in global_sc:
+        if k in ("trafico", "humo", "agua_riego"):
+            # Toma el máximo ponderado para detectar escapes de carros o focos locales
+            combinado[k] = max(global_sc[k], 0.55 * global_sc[k] + 0.45 * inf_sc[k])
+        else:
+            combinado[k] = 0.75 * global_sc[k] + 0.25 * inf_sc[k]
+    return combinado
+
+def inferencia_fisica_emergencia(imagen_rgb):
+    """Solo se usa si no hay ni GROQ_API_KEY ni HF_TOKEN configurados."""
     h, w, _ = imagen_rgb.shape
     corte = int(h * 0.62)
     sup = imagen_rgb[:corte, :, :].astype(np.float32) / 255.0
-    inf = imagen_rgb[corte:, :, :].astype(np.float32) / 255.0
     full = imagen_rgb.astype(np.float32) / 255.0
-
     R, G, B = sup[:, :, 0], sup[:, :, 1], sup[:, :, 2]
     dark = np.min(sup, axis=2)
     bright = np.max(sup, axis=2)
     sat = np.where(bright > 1e-4, (bright - dark) / bright, 0.0)
 
-    bh, bw = max(1, sup.shape[0] // 8), max(1, sup.shape[1] // 8)
-    bloques = bright[:bh*8, :bw*8].reshape(bh, 8, bw, 8).std(axis=(1, 3))
-    turbulencia_local = float(np.mean(bloques))
-
-    p90_dark = float(np.percentile(dark, 90))
-    p20_dark = float(np.percentile(dark, 20))
-    rango_pluma = p90_dark - p20_dark
-
+    rango_pluma = float(np.percentile(dark, 90) - np.percentile(dark, 20))
     velo = (dark > 0.36) & (sat < 0.26)
     frac_velo = float(np.mean(velo))
     frac_velo_frio = float(np.mean(velo & (B >= R - 0.008)))
-    frac_velo_calido = float(np.mean(velo & (R > B + 0.02)))
-    frac_humo_gris_denso = float(np.mean((bright > 0.20) & (bright < 0.58) & (sat < 0.16) & (R >= B - 0.01)))
     frac_llama = float(np.mean((full[:, :, 0] > 0.78) & (full[:, :, 1] > 0.32) & (full[:, :, 2] < 0.32)))
     frac_azul = float(np.mean((B > R + 0.06) & (B > 0.32)))
-    oscuro_tormenta = float(np.mean(bright < 0.23))
-    asfalto_inf = float(np.mean((np.max(inf, axis=2) < 0.32) & ((np.max(inf, axis=2) - np.min(inf, axis=2)) < 0.15)))
 
-    s_humo = 0.04
-    if frac_llama > 0.004:
-        s_humo += min(0.75, frac_llama * 22.0)
-    if (frac_velo > 0.18 or frac_humo_gris_denso > 0.22) and (rango_pluma > 0.24 or turbulencia_local > 0.028 or frac_velo_calido > 0.10):
-        s_humo += (frac_velo * 0.75) + (rango_pluma * 0.85) + (frac_velo_calido * 0.65) + (frac_humo_gris_denso * 0.45)
-
-    s_neblina = 0.04
-    if frac_velo > 0.28 and frac_llama < 0.003:
-        homogeneidad = max(0.0, 1.0 - (rango_pluma * 2.2))
-        ratio_frio = frac_velo_frio / (frac_velo + 1e-5)
-        if homogeneidad > 0.35 and ratio_frio > 0.48 and turbulencia_local < 0.032:
-            s_neblina += (frac_velo * 0.95) + (homogeneidad * 0.55)
-
-    s_lluvia = 0.04 + (0.75 if (oscuro_tormenta > 0.46 and frac_llama < 0.003) else 0.0)
-    s_trafico = 0.04 + (asfalto_inf * 0.55 if (frac_velo > 0.10 and frac_azul < 0.25) else 0.0)
-    s_agua = 0.03
-    s_limpio = 0.10 + (frac_azul * 1.15) + (0.55 if (frac_velo < 0.18 and frac_llama < 0.003 and oscuro_tormenta < 0.35) else 0.0)
-
-    raw = {
-        "limpio": s_limpio,
-        "humo": s_humo,
-        "neblina": s_neblina,
-        "agua_riego": s_agua,
-        "lluvia": s_lluvia,
-        "trafico": s_trafico
-    }
-    tot = sum(raw.values())
-    return {k: v / tot for k, v in raw.items()}
+    clases = {"limpio": 0.45, "humo": 0.08, "neblina": 0.12, "agua_riego": 0.05, "lluvia": 0.10, "trafico": 0.20}
+    if frac_llama > 0.004 or (frac_velo > 0.20 and rango_pluma > 0.26):
+        clases["humo"] = 0.72
+        clases["limpio"] = 0.10
+    elif frac_velo > 0.30 and frac_velo_frio > frac_velo * 0.55 and rango_pluma <= 0.26:
+        clases["neblina"] = 0.72
+        clases["limpio"] = 0.12
+    elif frac_azul > 0.25:
+        clases["limpio"] = 0.85
+    return clases
 
 def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     clases_vacias = {"limpio": 0.85, "humo": 0.03, "neblina": 0.05, "agua_riego": 0.02, "lluvia": 0.02, "trafico": 0.03}
@@ -177,23 +229,37 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     corte = int(h * 0.62)
     dark_full = np.min(imagen_rgb, axis=2)
     densidad_optica = float(np.percentile(dark_full[:corte, :], 80) / 255.0)
+    pil_img = Image.fromarray(imagen_rgb)
 
-    probs_fisica = inferencia_fisica_pura_imagen(imagen_rgb)
-    probs_clip = inferencia_clip_remota(imagen_rgb)
+    observacion_ia = ""
+    clases = None
+    motor_usado = ""
 
-    if probs_clip is not None:
-        motor_usado = "CLIP ViT-B/32 + Espectro DCP"
-        clases = {k: 0.82 * probs_clip[k] + 0.18 * probs_fisica[k] for k in probs_fisica}
-    else:
-        motor_usado = "Visión Física DCP Multi-Canal"
-        clases = probs_fisica
+    # 1. Intentar Groq Vision (Razonamiento Multimodal Real)
+    try:
+        clases, observacion_ia = inferencia_vlm_groq(pil_img)
+        if clases is not None:
+            motor_usado = "Llama-3.2 Vision Multimodal"
+    except Exception:
+        clases = None
 
-    if precip > 0.5:
-        clases["lluvia"] += 0.25
+    # 2. Si no hay Groq, usar SigLIP-SO400M Multi-Zona (Hugging Face)
+    if clases is None:
+        try:
+            clases = inferencia_siglip_multizona(pil_img)
+            if clases is not None:
+                motor_usado = "SigLIP-SO400M Multi-Zona"
+        except Exception:
+            clases = None
 
-    total_p = sum(clases.values())
+    # 3. Último respaldo si no hay ninguna API Key en Render
+    if clases is None:
+        motor_usado = "Modo Sin API Key (Configura GROQ_API_KEY o HF_TOKEN en Render)"
+        clases = inferencia_fisica_emergencia(imagen_rgb)
+
+    total_p = sum(clases.values()) or 1.0
     for k in clases:
-        clases[k] /= total_p
+        clases[k] = max(0.0, clases[k] / total_p)
 
     dominante = max(clases, key=clases.get)
     confianza = clases[dominante] * 100.0
@@ -205,7 +271,11 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     if dominante == "humo" and clases["humo"] >= 0.30:
         fenomeno_str = f"🔥 Humo / Incendio Detectado ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.85 + (clases["humo"] * 1.6)
-        humo_aditivo = 52.0 + (clases["humo"] * 90.0) + (densidad_optica * 20.0)
+        humo_aditivo = 55.0 + (clases["humo"] * 95.0) + (densidad_optica * 20.0)
+    elif dominante == "trafico" and clases["trafico"] >= 0.28:
+        fenomeno_str = f"🚗💨 Humo Vehicular / Tráfico Detectado ({motor_usado}: {confianza:.1f}%)"
+        factor_optico = 1.38 + (clases["trafico"] * 0.6)
+        humo_aditivo = 26.0 + (clases["trafico"] * 45.0)
     elif dominante == "agua_riego":
         fenomeno_str = f"💦 Riego / Aspersión de Agua Detectada ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.92
@@ -215,21 +285,19 @@ def analizar_escena_con_ia(imagen_rgb, humedad, precip, temp, vel_viento, hora):
     elif dominante == "lluvia":
         fenomeno_str = f"🌧️ Nubosidad / Lluvia Inminente ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 0.80
-    elif dominante == "trafico":
-        fenomeno_str = f"🚗💨 Tráfico Denso / Humo Vehicular ({motor_usado}: {confianza:.1f}%)"
-        factor_optico = 1.30
-        humo_aditivo = 22.0 + (clases["trafico"] * 40.0)
     else:
         fenomeno_str = f"☀️ Atmósfera Limpia / Sin Humo ({motor_usado}: {confianza:.1f}%)"
         factor_optico = 1.0
 
-    no2_est = (8.0 + carga_vehicular * 32.0 + clases["humo"] * 28.0) / (vel_viento + 0.65)
-    co_est = (0.28 + carga_vehicular * 1.25 + clases["humo"] * 1.65) / (vel_viento + 0.65)
+    if observacion_ia:
+        fenomeno_str += f" — {observacion_ia}"
+
+    no2_est = (8.0 + carga_vehicular * 36.0 + clases["humo"] * 28.0) / (vel_viento + 0.65)
+    co_est = (0.28 + carga_vehicular * 1.40 + clases["humo"] * 1.65) / (vel_viento + 0.65)
 
     detalle = (
         f"IA Visual → Limpio: {clases['limpio']*100:.0f}% | Humo: {clases['humo']*100:.0f}% | "
-        f"Neblina: {clases['neblina']*100:.0f}% | Riego/Agua: {clases['agua_riego']*100:.0f}% | "
-        f"Lluvia: {clases['lluvia']*100:.0f}% | Tráfico: {clases['trafico']*100:.0f}%"
+        f"Humo Carro: {clases['trafico']*100:.0f}% | Neblina: {clases['neblina']*100:.0f}%"
     )
 
     mapa_b64 = generar_mapa_calor_b64(dark_full, corte)
@@ -321,7 +389,7 @@ def calcular_core(
     }
 
 # ==============================================================================
-# 4. API REST + INTERFAZ WEB COMPLETA (SIN F-STRINGS EN HTML)
+# 4. API REST + INTERFAZ WEB
 # ==============================================================================
 app = FastAPI(title="AIREAI Cerebro Real API")
 app.add_middleware(
@@ -333,7 +401,11 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "clip_activo": bool(HF_TOKEN)}
+    return {
+        "status": "ok",
+        "groq_vision_activo": bool(GROQ_API_KEY),
+        "siglip_hf_activo": bool(HF_TOKEN)
+    }
 
 @app.post("/analizar_tiempo_real")
 async def analizar_tiempo_real(
@@ -418,10 +490,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="grid">
     <div>
       <div class="card">
-        <div style="font-weight:800;font-size:14px;color:#0f172a;margin-bottom:4px;">📷 Visión Artificial en Tiempo Real o Fotografía</div>
-        <div style="font-size:11px;color:#64748b;margin-bottom:6px;">La IA evalúa la foto directamente sin que tengas que ajustar números manualmente.</div>
+        <div style="font-weight:800;font-size:14px;color:#0f172a;margin-bottom:4px;">📷 Visión Multimodal en Tiempo Real o Fotografía</div>
         <div class="cam-box">
-          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o sube una foto de incendio, neblina, tráfico o cielo</div>
+          <div id="cam-placeholder" class="cam-placeholder">Activa la cámara en vivo o sube una foto de incendio, humo de carro, neblina o cielo</div>
           <video id="video" autoplay playsinline></video>
           <img id="preview" alt="Captura">
           <canvas id="canvas" style="display:none;"></canvas>
@@ -633,7 +704,7 @@ async function analizar(silencioso = false){
     if(blobActual) fd.append("imagen", blobActual, "captura.jpg");
 
     if(!silencioso){
-      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando imagen y atmósfera en tiempo real...</div>";
+      document.getElementById("salida").innerHTML = "<div style='color:#38bdf8;font-weight:700;'>⏳ Analizando imagen con IA Multimodal...</div>";
     }
 
     const r = await fetch("/analizar_tiempo_real", {method:"POST", body:fd});
@@ -654,7 +725,7 @@ async function analizar(silencioso = false){
       </div>
       <div style="font-size:14px;margin-bottom:10px;"><b>Diagnóstico:</b> ${d.escena}</div>
       ${barra("🔥 Humo / Incendio", p.humo || 0, "#ef4444")}
-      ${barra("🚗💨 Tráfico Vehicular", p.trafico || 0, "#f97316")}
+      ${barra("🚗💨 Humo Vehicular / Tráfico", p.trafico || 0, "#f97316")}
       ${barra("🌫️ Neblina Húmeda", p.neblina || 0, "#94a3b8")}
       ${barra("💦 Agua / Riego", p.agua_riego || 0, "#06b6d4")}
       ${barra("🌧️ Lluvia / Nubes", p.lluvia || 0, "#3b82f6")}
@@ -679,9 +750,16 @@ async function analizar(silencioso = false){
 
 @app.get("/", response_class=HTMLResponse)
 def web_gradio_style():
-    token_badge = "● CLIP ViT-B/32 + Física DCP + LightGBM" if HF_TOKEN else "● Visión Física DCP + LightGBM (Agrega HF_TOKEN para CLIP)"
-    badge_bg = "#dcfce7" if HF_TOKEN else "#e0f2fe"
-    badge_fg = "#166534" if HF_TOKEN else "#0369a1"
+    if GROQ_API_KEY:
+        token_badge = "● Llama-3.2 Vision Multimodal + LightGBM"
+        badge_bg, badge_fg = "#dcfce7", "#166534"
+    elif HF_TOKEN:
+        token_badge = "● SigLIP-SO400M Multi-Zona + LightGBM"
+        badge_bg, badge_fg = "#dcfce7", "#166534"
+    else:
+        token_badge = "⚠️ Agrega GROQ_API_KEY o HF_TOKEN en Render"
+        badge_bg, badge_fg = "#fef3c7", "#92400e"
+
     return (
         HTML_TEMPLATE
         .replace("__TOKEN_BADGE__", token_badge)
