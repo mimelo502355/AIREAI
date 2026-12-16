@@ -84,6 +84,27 @@ def imagen_a_b64(pil_img, max_size=512):
     copia.save(buf, format="JPEG", quality=88)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
+def obtener_modelos_groq_activos():
+    """Consulta el catálogo vivo de Groq para usar siempre los modelos vigentes."""
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/models",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "User-Agent": "AIREAI-Monitor/2.0"
+        },
+        method="GET"
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    ids = [m["id"] for m in data.get("data", []) if "id" in m]
+    # Priorizar modelos multimodales / vision / llama-4 / qwen / gemma
+    prioritarios = [
+        m for m in ids
+        if any(k in m.lower() for k in ["vision", "llama-4", "scout", "maverick", "vl", "pixtral", "gemma-3"])
+        and "guard" not in m.lower()
+    ]
+    return prioritarios if prioritarios else ids[:4]
+
 def inferencia_vlm_groq(pil_img):
     if not GROQ_API_KEY:
         raise RuntimeError("Falta GROQ_API_KEY")
@@ -102,8 +123,10 @@ def inferencia_vlm_groq(pil_img):
         '{"humo":0.0,"trafico":0.0,"neblina":0.0,"agua_riego":0.0,"lluvia":0.0,"limpio":0.0,"observacion":"descripcion corta en espanol"}'
     )
 
-    ultimo_error = ""
-    for modelo_id in GROQ_VISION_MODELS:
+    modelos_disponibles = obtener_modelos_groq_activos()
+    ultimo_error = "Sin modelos multimodales en Groq"
+
+    for modelo_id in modelos_disponibles:
         try:
             body = json.dumps({
                 "model": modelo_id,
@@ -134,7 +157,7 @@ def inferencia_vlm_groq(pil_img):
             txt = data["choices"][0]["message"]["content"].strip()
             ini, fin = txt.find("{"), txt.rfind("}") + 1
             if ini == -1 or fin <= ini:
-                raise RuntimeError(f"JSON no encontrado en respuesta: {txt[:80]}")
+                raise RuntimeError(f"JSON no encontrado: {txt[:60]}")
             parsed = json.loads(txt[ini:fin])
 
             clases = {
@@ -145,16 +168,15 @@ def inferencia_vlm_groq(pil_img):
                 "lluvia": float(parsed.get("lluvia", 0.0)),
                 "limpio": float(parsed.get("limpio", 0.0)),
             }
-            obs = str(parsed.get("observacion", ""))
+            obs = f"[{modelo_id.split('/')[-1]}] " + str(parsed.get("observacion", ""))
             return clases, obs
         except urllib.error.HTTPError as he:
             detalle_err = he.read().decode("utf-8", errors="ignore")
-            ultimo_error = f"HTTP {he.code}: {detalle_err[:90]}"
+            ultimo_error = f"{modelo_id} -> HTTP {he.code}: {detalle_err[:70]}"
         except Exception as ex:
-            ultimo_error = str(ex)[:90]
+            ultimo_error = f"{modelo_id} -> {str(ex)[:70]}"
 
     raise RuntimeError(ultimo_error)
-
 def llamar_siglip_crop(pil_crop):
     img_b64 = imagen_a_b64(pil_crop, 384)
     payload = json.dumps({
